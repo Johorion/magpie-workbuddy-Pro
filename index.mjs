@@ -14,6 +14,9 @@ import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, readdir
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { createGunzip, gzipSync } from "node:zlib"
+import { createGrowth } from "./src/workbuddy/growth.mjs"
+import { fetchCompensation, claimCompensation } from "./src/workbuddy/bonus.mjs"
+import { redactText as redactShared } from "./src/redact.mjs"
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
 // asking every poll ms for at most total ms, each ask given ask ms to be
@@ -6720,6 +6723,105 @@ async function idleTimed(res, site, ms) {
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
 
+// ---- upstream growth centre / limited compensation port ----------------------
+const GROWTH_CENTER = "growth_center"
+const AUTO_COMPENSATION = "auto_compensation"
+const growthRunning = new Map()
+const growthOriginOf = (site) => site.ai ? "https://www.workbuddy.ai" : "https://www.workbuddy.cn"
+const GROWTH_BILLING = "https://www.codebuddy.cn"
+function growthHeadersOf(site, a) {
+  const origin = growthOriginOf(site)
+  return {
+    Authorization: `Bearer ${a.access}`,
+    "X-User-Id": a.uid ?? "",
+    "Content-Type": "application/json",
+    Accept: "application/json, text/plain, */*",
+    Origin: origin,
+    Referer: `${origin}/profile/growth-center`,
+    "X-Domain": a.domain || new URL(origin).host,
+    "X-Product": "SaaS",
+    "X-IDE-Type": "WorkBuddy",
+    "X-IDE-Name": "WorkBuddy",
+    "X-IDE-Version": site.app,
+    "X-Requested-With": "XMLHttpRequest",
+    "X-Agent-Intent": "craft",
+    "X-Agent-Purpose": "conversation",
+    "User-Agent": cliAgent(site),
+    ...(a.enterpriseId ? { "X-Enterprise-Id": a.enterpriseId, "X-Tenant-Id": a.enterpriseId } : { "X-No-Enterprise-Id": "1" }),
+  }
+}
+function growthClientOf(site, a) {
+  const origin = growthOriginOf(site)
+  const billingBase = site.ai ? origin : GROWTH_BILLING
+  const request = async (path, { body, headers: extra, billing = false } = {}) => {
+    const base = billing ? billingBase : origin
+    let response
+    for (let attempt = 0; ; attempt++) {
+      response = await fetch(base + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { ...growthHeadersOf(site, a), ...(extra ?? {}) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(30_000),
+      })
+      const retriable = response.status === 429 || [502, 503, 504].includes(response.status)
+      if (!retriable || attempt >= 2) break
+      await new Promise((r) => setTimeout(r, 5_000 * (attempt + 1)))
+    }
+    const text = await response.text()
+    let payload
+    try { payload = JSON.parse(text) } catch { throw new Error(`${path}: HTTP ${response.status}，上游返回的不是 JSON`) }
+    if (!response.ok || (payload?.code !== undefined && payload.code !== 0)) {
+      const e = new Error(`${path}: HTTP ${response.status}，${redactShared(payload?.msg || payload?.message || `code=${payload?.code}`)}`)
+      e.status = response.status
+      e.code = payload?.code
+      if (response.status === 401) e.unauthorized = true
+      if (response.status === 429) e.limited = true
+      throw e
+    }
+    return payload.data
+  }
+  return { origin, headers: () => growthHeadersOf(site, a), request, fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(90_000) }), refresh: async () => false }
+}
+function growthStatePath(site) { return join(homedir(), ".cache", "magpie", `workbuddy-growth-${site.id}.json`) }
+function readGrowthState(site) { try { return JSON.parse(readFileSync(growthStatePath(site), "utf8")) ?? {} } catch { return {} } }
+function writeGrowthState(site, all) { try { const file = growthStatePath(site); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify(all), { mode: 0o600 }) } catch {} }
+function startGrowth(site, a, magpie) {
+  if (site.ai || !magpie || magpie.option?.(site.id, GROWTH_CENTER) !== true) return
+  const key = `${site.id}:${a.uid || a.accountId || "account"}`
+  if (growthRunning.has(key)) return
+  const job = (async () => {
+    const all = readGrowthState(site); const state = all[key] ?? {}
+    const growth = createGrowth({ site, account: { id: key, name: a.accountId || "", auth: a }, client: growthClientOf(site, a), state, log: (m) => console.error(`[workbuddy-growth] ${key} ${redactShared(m)}`) })
+    try { await growth.run({ actions: ["activity", "tasks", "travel", "bonus"] }) } finally { all[key] = state; writeGrowthState(site, all) }
+  })().catch((e) => console.error(`[workbuddy-growth] ${key} 本轮失败：${redactShared(e.message)}`)).finally(() => growthRunning.delete(key))
+  growthRunning.set(key, job)
+}
+async function autoCompensation(site, a, magpie) {
+  if (site.ai || magpie?.option?.(site.id, AUTO_COMPENSATION) !== true) return
+  try {
+    const base = GROWTH_BILLING
+    const headers = growthHeadersOf(site, a)
+    const state = await fetchCompensation({ base, headers })
+    if (state?.claimable) await claimCompensation({ base, headers })
+  } catch (e) { console.error(`[workbuddy-compensation] ${redactShared(e?.message ?? String(e))}`) }
+}
+function growthOption() {
+  return {
+    key: GROWTH_CENTER, label: "签到后运行成长中心", default: false,
+    description: "仅国服，默认关闭。开启后每日签到成功会在后台执行成长中心一轮：领任务奖励、首只 Buddy、猫猫旅行、补签兑换、抽奖、新手礼包与活动补偿。会消耗一次性权益。",
+    labels: { zh: "签到后运行成长中心" },
+    descriptions: { zh: "仅国服，默认关闭。开启后每日签到成功会在后台执行成长中心一轮：领任务奖励、首只 Buddy、猫猫旅行、补签兑换、抽奖、新手礼包与活动补偿。会消耗一次性权益。" },
+  }
+}
+function compensationOption() {
+  return {
+    key: AUTO_COMPENSATION, label: "自动领取限时补偿", default: false,
+    description: "仅国服，默认关闭。每日签到后查询限时补偿，有可领取的一次性补偿时自动领取一次。",
+    labels: { zh: "自动领取限时补偿" },
+    descriptions: { zh: "仅国服，默认关闭。每日签到后查询限时补偿，有可领取的一次性补偿时自动领取一次。" },
+  }
+}
+
 function makePlugin(site) {
   // the models of this site that refused tool results then the user's
   // message, for this run: their next chats go with replyAfterTools at once
@@ -6973,7 +7075,10 @@ function makePlugin(site) {
           if (auth?.type === "api") return { outcome: "ineligible", message: "check-in needs a signed-in account, not an API key" }
           if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { outcome: "failed", message: "not signed in" }
           const a = await current(site, client, auth)
-          return await checkinOf(site, a, { waits: [2000, 4000] })
+          const outcome = await checkinOf(site, a, { waits: [2000, 4000] })
+          startGrowth(site, a, magpie)
+          await autoCompensation(site, a, magpie)
+          return outcome
         },
       }),
       options: [
@@ -7008,7 +7113,7 @@ function makePlugin(site) {
         },
         // the China build's deepseek-v4.1-flash window counted from this
         // machine's ledger and routed on (CN_ESTIMATE, plugins#1806)
-        ...(site.ai ? [] : [cnEstimateOption()]),
+        ...(site.ai ? [] : [cnEstimateOption(), growthOption(), compensationOption()]),
       ],
       async loader(getAuth) {
         const auth = await getAuth()

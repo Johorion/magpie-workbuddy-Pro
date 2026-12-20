@@ -6588,6 +6588,101 @@ async function heardAnswer(res, format) {
   return new Response(JSON.stringify({ text }), { status: 200, headers: { "content-type": "application/json" } })
 }
 
+// ---- upstream fork resilience port: timeouts, cooldown, error kind ----------
+const envMs = (name, fallback) => {
+  const n = Number(process.env[name])
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+const WB_COOLDOWN = new Map()
+const wbCooldownKey = (site, a) => `${site.id}\n${a?.uid ?? a?.accountId ?? a?.user ?? a?.key ?? ""}`
+function cooldownLeft(site, a) {
+  const k = wbCooldownKey(site, a), until = WB_COOLDOWN.get(k) ?? 0
+  if (until > Date.now()) return until - Date.now()
+  WB_COOLDOWN.delete(k)
+  return 0
+}
+function retryAfterMs(v) {
+  if (!v) return 0
+  const n = Number(v)
+  if (Number.isFinite(n)) return Math.max(0, n * 1000)
+  const d = Date.parse(v)
+  return Number.isFinite(d) ? Math.max(0, d - Date.now()) : 0
+}
+function noteCooldown(site, a, res) {
+  if (res.status !== 429) return
+  const max = envMs("WORKBUDDY_MAX_RATE_LIMIT_COOLDOWN_MS", 1_800_000)
+  const fallback = envMs("WORKBUDDY_RATE_LIMIT_COOLDOWN_MS", 60_000)
+  const ms = Math.min(Math.max(retryAfterMs(res.headers.get("retry-after")) || fallback, 1000), max)
+  WB_COOLDOWN.set(wbCooldownKey(site, a), Date.now() + ms)
+}
+function cooldownResponse(site, ms) {
+  const secs = Math.ceil(ms / 1000)
+  return new Response(JSON.stringify({ error: { message: `${site.name}: 账号限流冷却中，约 ${secs} 秒后可再试`, type: "rate_limit_error", code: "rate_limit_cooldown" } }), {
+    status: 429, headers: { "content-type": "application/json; charset=utf-8", "retry-after": String(secs) },
+  })
+}
+function timeoutAnswer(site) {
+  return new Response(JSON.stringify({ error: { message: `${site.name}: 等待上游首包超时，请稍后重试`, type: "timeout_error", code: "first_packet_timeout" } }), {
+    status: 504, headers: { "content-type": "application/json; charset=utf-8" },
+  })
+}
+async function errorDecorated(res, site, a) {
+  if (res.status !== 403 && res.status !== 402 && res.status !== 404 && res.status < 500) return res
+  const headers = new Headers(res.headers)
+  let kind = ""
+  if (res.status === 403) {
+    const text = await res.clone().text().catch(() => "")
+    if (/risk|风控|频繁|安全|异常|繁忙|too many|rate limit/i.test(text)) kind = "risk"
+    else if (/content.?filter|内容|敏感|安全审核/i.test(text)) kind = "content_filter"
+    else kind = "permission"
+    headers.set("X-WorkBuddy-Error-Kind", kind)
+    if (kind === "risk" && a) {
+      const k = wbCooldownKey(site, a)
+      const n = (WB_COOLDOWN.get(k + "\nrisk") ?? 0) + 1
+      WB_COOLDOWN.set(k + "\nrisk", n)
+      const base = envMs("WORKBUDDY_RISK_COOLDOWN_MS", 30_000)
+      const max = envMs("WORKBUDDY_MAX_RISK_COOLDOWN_MS", 600_000)
+      WB_COOLDOWN.set(k, Date.now() + Math.min(base * 2 ** Math.min(n - 1, 10), max))
+    }
+  } else if (res.status === 429) headers.set("X-WorkBuddy-Error-Kind", "rate_limit")
+  else if (res.status === 402) headers.set("X-WorkBuddy-Error-Kind", "quota")
+  else if (res.status === 404) headers.set("X-WorkBuddy-Error-Kind", "not_found")
+  else headers.set("X-WorkBuddy-Error-Kind", "upstream")
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+}
+async function idleTimed(res, site, ms) {
+  if (!res.body || res.status >= 400 || !(ms > 0) || !/event-stream/i.test(res.headers.get("content-type") ?? "")) return res
+  const reader = res.body.getReader()
+  const enc = new TextEncoder()
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  const stream = new ReadableStream({
+    async pull(ctl) {
+      let timer
+      try {
+        const r = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("wb_idle_timeout")), ms) }),
+        ])
+        clearTimeout(timer)
+        if (r.done) { ctl.close(); return }
+        ctl.enqueue(r.value)
+      } catch (e) {
+        clearTimeout(timer)
+        if (e?.message === "wb_idle_timeout") {
+          const msg = `${site.name}: 流式响应空闲超过 ${Math.round(ms / 1000)} 秒，已结束`
+          ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: msg, type: "timeout_error", code: "stream_idle_timeout" } })}\n\ndata: [DONE]\n\n`))
+          ctl.close()
+          reader.cancel().catch(() => {})
+        } else ctl.error(e)
+      }
+    },
+    cancel(reason) { return reader.cancel(reason).catch(() => {}) },
+  })
+  return new Response(stream, { status: res.status, statusText: res.statusText, headers })
+}
+
 function makePlugin(site) {
   // the models of this site that refused tool results then the user's
   // message, for this run: their next chats go with replyAfterTools at once
@@ -6610,16 +6705,34 @@ function makePlugin(site) {
   return async ({ client, magpie }) => {
   // each account's list as last read, for FREE_ONLY: {at, list}
   const lists = new Map()
+  const lastGood = new Map()
+  const pendingLists = new Map()
   const listKey = (a) => `${a.uid ?? ""}|${a.enterpriseId ?? ""}|${a.source === "key" ? a.key : ""}`
   // listed is the account's live list, read again past PRICE_TTL
   const listed = async (a, fresh = false) => {
     const k = listKey(a)
     const was = lists.get(k)
     if (!fresh && was && Date.now() - was.at < PRICE_TTL) return was.list
-    const list = await liveModels(site, a)
-    lists.set(k, { at: Date.now(), list })
-    if (lists.size > 64) lists.delete(lists.keys().next().value)
-    return list
+    if (pendingLists.has(k)) return pendingLists.get(k)
+    const job = (async () => {
+      try {
+        const list = await liveModels(site, a)
+        const at = Date.now()
+        lists.set(k, { at, list })
+        lastGood.set(k, { at, list })
+        if (lists.size > 64) lists.delete(lists.keys().next().value)
+        if (lastGood.size > 64) lastGood.delete(lastGood.keys().next().value)
+        return list
+      } catch (e) {
+        const good = lastGood.get(k)
+        const stale = envMs("WORKBUDDY_CATALOG_STALE_MS", 300_000)
+        if (!(magpie?.option?.(site.id, FREE_ONLY) === true) && good && Date.now() - good.at < stale) return good.list
+        throw e
+      }
+    })()
+    pendingLists.set(k, job)
+    job.finally(() => pendingLists.delete(k)).catch(() => {})
+    return job
   }
   // effortList is the list a chat's default effort is read from
   // (withDefaultEffort): listed's, or null when there is none to read — a
@@ -6967,9 +7080,25 @@ function makePlugin(site) {
               const z = gzipped(completion, b)
               if (z) headers.set("Content-Encoding", "gzip")
               else headers.delete("Content-Encoding")
-              return fetch(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
-                (res) => emptyRefusal(site, a, res, init?.signal),
-                (e) => unanswered(site, a, z ?? b, e, init?.signal),
+              const cool = cooldownLeft(site, a)
+              if (cool) return Promise.resolve(cooldownResponse(site, cool))
+              const timeoutMs = envMs("WORKBUDDY_FIRST_PACKET_TIMEOUT_MS", 60_000)
+              const ctl = new AbortController()
+              let timedOut = false
+              const timer = setTimeout(() => { timedOut = true; ctl.abort() }, timeoutMs)
+              const signal = init?.signal ? AbortSignal.any([init.signal, ctl.signal]) : ctl.signal
+              return fetch(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b, signal }).then(
+                (res) => {
+                  clearTimeout(timer)
+                  noteCooldown(site, a, res)
+                  const out = emptyRefusal(site, a, res, signal)
+                  return idleTimed(out, site, envMs("WORKBUDDY_STREAM_IDLE_TIMEOUT_MS", 120_000)).then((r) => errorDecorated(r, site, a))
+                },
+                (e) => {
+                  clearTimeout(timer)
+                  if (timedOut && !init?.signal?.aborted) return timeoutAnswer(site)
+                  return unanswered(site, a, z ?? b, e, init?.signal)
+                },
               )
             }
             // a 401 is answered once, on whichever try meets it: by a

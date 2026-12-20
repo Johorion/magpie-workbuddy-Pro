@@ -1,6 +1,6 @@
 {
   "name": "@johorion/magpie-workbuddy",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "WorkBuddy 国内版 + 国际版一个包两个供应商 for Magpie：与客户端版本对齐、登录续期、设备身份、节流与隐藏型号。",
   "type": "module",
   "main": "./opencode.mjs",
@@ -14,7 +14,10 @@
     "registry-entry.json",
     "icon.png",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "src",
+    "scripts",
+    "tests"
   ],
   "keywords": [
     "opencode",
@@ -34,5 +37,10 @@
   "homepage": "https://github.com/Johorion/magpie-workbuddy#readme",
   "bugs": {
     "url": "https://github.com/Johorion/magpie-workbuddy/issues"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs",
+    "doctor": "node scripts/doctor.mjs"
   }
 }

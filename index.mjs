@@ -2610,6 +2610,10 @@ function echoBack(v, target) {
     v.model = target
     changed = true
   }
+  if (v.type === "message_start" && v.message && typeof v.message.model === "string" && v.message.model !== target) {
+    v.message.model = target
+    changed = true
+  }
   for (const c of Array.isArray(v.choices) ? v.choices : []) {
     for (const at of [c?.message, c?.delta]) {
       if (!at || typeof at !== "object") continue
@@ -2630,10 +2634,35 @@ async function echoed(res, target) {
   const type = res.headers.get("content-type") ?? ""
   const isJson = /json/i.test(type)
   const isSse = /event-stream/i.test(type)
-  if (!isJson && !isSse) return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
+  if (!isJson && !isSse) {
+    // Missing or text/plain content type: sniff the body. JSON object/array
+    // is parsed as one answer; text beginning with SSE data lines is
+    // rewritten event by event; everything else is returned untouched.
+    const text = await res.text()
+    const trimmed = text.trimStart()
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        const v = JSON.parse(text)
+        if (echoBack(v, target)) return new Response(JSON.stringify(v), { status: res.status, statusText: res.statusText, headers })
+      } catch {}
+      return new Response(text, { status: res.status, statusText: res.statusText, headers })
+    }
+    if (!/^data:\s*(?:\{|\[DONE\])/m.test(text)) return new Response(text, { status: res.status, statusText: res.statusText, headers })
+    let saw = false
+    const lines = text.split(/\r?\n/).map((l) => {
+      const m = /^data:\s?(.*)$/.exec(l)
+      if (!m) return l
+      if (m[1].trim() === "[DONE]") { saw = true; return l }
+      try { const v = JSON.parse(m[1]); return echoBack(v, target) ? `data: ${JSON.stringify(v)}` : l } catch { return l }
+    })
+    let out = lines.join("\n")
+    if (!saw) out += (out.endsWith("\n\n") ? "" : "\n\n") + "data: [DONE]"
+    headers.set("content-type", "text/event-stream; charset=utf-8")
+    return new Response(out, { status: res.status, statusText: res.statusText, headers })
+  }
   if (isJson) {
     const text = await res.text()
     try {
@@ -6626,6 +6655,13 @@ function timeoutAnswer(site) {
     status: 504, headers: { "content-type": "application/json; charset=utf-8" },
   })
 }
+function redactText(value) {
+  return String(value ?? "")
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, "$1<redacted>")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "<redacted-jwt>")
+    .replace(/\b(?:sk|ak|ck|pt)[_-][A-Za-z0-9_-]{10,}\b/g, "<redacted-key>")
+    .replace(/((?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*)[^\s,;}"]+/gi, "$1<redacted>")
+}
 async function errorDecorated(res, site, a) {
   if (res.status !== 403 && res.status !== 402 && res.status !== 404 && res.status < 500) return res
   const headers = new Headers(res.headers)
@@ -6648,7 +6684,8 @@ async function errorDecorated(res, site, a) {
   else if (res.status === 402) headers.set("X-WorkBuddy-Error-Kind", "quota")
   else if (res.status === 404) headers.set("X-WorkBuddy-Error-Kind", "not_found")
   else headers.set("X-WorkBuddy-Error-Kind", "upstream")
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+  const text = await res.text()
+  return new Response(redactText(text), { status: res.status, statusText: res.statusText, headers })
 }
 async function idleTimed(res, site, ms) {
   if (!res.body || res.status >= 400 || !(ms > 0) || !/event-stream/i.test(res.headers.get("content-type") ?? "")) return res
@@ -7656,4 +7693,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }

@@ -173,7 +173,41 @@ const SITES = {
 // China build by the reporter of plugins#563 (0 reasoning tokens, a 30-item
 // prompt in 14s instead of 50s). Without the level magpie sends "low" for
 // a client's "none".
-const OFF_TAKEN = new Set(["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"])
+const OFF_TAKEN = new Set(["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214-sg"])
+
+// Public model ids aligned with the 1214 fingerprint (upstream fork
+// 2026-12-17/19). The vendor is still called with the original id through
+// api.id; old ids stay accepted as request aliases and echo back under the
+// public id.
+const PUBLIC_MODEL_IDS = {
+  workbuddy: {
+    "deepseek-v4.1-flash": "deepseek-v4.1-flash-1214",
+  },
+  "workbuddy-ai": {
+    "deepseek-v4.1-flash": "deepseek-v4.1-flash-1214",
+    "deepseek-v4.1-flash-sg": "deepseek-v4.1-flash-1214-sg",
+  },
+}
+const PUBLIC_MODEL_NAMES = {
+  workbuddy: {
+    "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
+  },
+  "workbuddy-ai": {
+    "deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
+    "deepseek-v4.1-flash-sg": "DeepSeek V4.1 Flash 1214 (SG)",
+  },
+}
+function publicIdOf(site, id) {
+  return PUBLIC_MODEL_IDS[site.id]?.[id] ?? id
+}
+function upstreamIdOf(site, id) {
+  const map = PUBLIC_MODEL_IDS[site.id] ?? {}
+  for (const [raw, pub] of Object.entries(map)) if (pub === id) return raw
+  return id
+}
+function publicNameOf(site, rawId, fallback) {
+  return PUBLIC_MODEL_NAMES[site.id]?.[rawId] ?? fallback
+}
 
 // textOnly says whether site drops the images sent to model, whatever its
 // config says. On 2026-10-13, with a real WorkBuddy AI account (Yirasumi on
@@ -2531,6 +2565,81 @@ function renamed(res, names) {
       },
     }),
   )
+  return new Response(body, { status: res.status, statusText: res.statusText, headers })
+}
+
+// echoBack writes a successful reply's model back to the public id the
+// caller asked for, and mirrors reasoning_content on message/delta objects.
+// Upstream fork's 2026-12-17/19 echo normalization, kept small enough for
+// this single-file plugin.
+function echoBack(v, target) {
+  if (!v || typeof v !== "object" || typeof target !== "string" || !target) return false
+  let changed = false
+  if (typeof v.model === "string" && v.model !== target) {
+    v.model = target
+    changed = true
+  }
+  for (const c of Array.isArray(v.choices) ? v.choices : []) {
+    for (const at of [c?.message, c?.delta]) {
+      if (!at || typeof at !== "object") continue
+      if (typeof at.reasoning_content === "string" && at.reasoning === undefined) {
+        at.reasoning = at.reasoning_content
+        changed = true
+      } else if (typeof at.reasoning === "string" && at.reasoning_content === undefined) {
+        at.reasoning_content = at.reasoning
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
+async function echoed(res, target) {
+  if (!target || !res.body || res.status >= 400) return res
+  const type = res.headers.get("content-type") ?? ""
+  const isJson = /json/i.test(type)
+  const isSse = /event-stream/i.test(type)
+  if (!isJson && !isSse) return res
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  if (isJson) {
+    const text = await res.text()
+    try {
+      const v = JSON.parse(text)
+      if (echoBack(v, target)) return new Response(JSON.stringify(v), { status: res.status, statusText: res.statusText, headers })
+    } catch {}
+    return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  }
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  let rest = ""
+  let sawDone = false
+  const line = (l) => {
+    const m = /^data:\s?(.*)$/.exec(l)
+    if (!m) return l
+    if (m[1].trim() === "[DONE]") { sawDone = true; return l }
+    try {
+      const v = JSON.parse(m[1])
+      return echoBack(v, target) ? `data: ${JSON.stringify(v)}` : l
+    } catch {
+      return l
+    }
+  }
+  const body = res.body.pipeThrough(new TransformStream({
+    transform(chunk, ctl) {
+      rest += dec.decode(chunk, { stream: true })
+      const lines = rest.split("\n")
+      rest = lines.pop()
+      if (lines.length) ctl.enqueue(enc.encode(lines.map(line).join("\n") + "\n"))
+    },
+    flush(ctl) {
+      rest += dec.decode()
+      let out = rest ? line(rest) : ""
+      if (!sawDone) out += (out && !out.endsWith("\n") ? "\n\n" : "") + "data: [DONE]"
+      if (out) ctl.enqueue(enc.encode(out))
+    },
+  }))
   return new Response(body, { status: res.status, statusText: res.statusText, headers })
 }
 
@@ -5694,8 +5803,8 @@ function variants(efforts) {
 // kimi-k3 with a two-colour PNG named both colours (plugins#572). Declared
 // text-only, as before, every model read as one that can't see.
 function configModels(site) {
-  return Object.fromEntries(site.models.map(([id, name, context, efforts, output]) => [id, {
-    name,
+  return Object.fromEntries(site.models.map(([id, name, context, efforts, output]) => [publicIdOf(site, id), {
+    name: publicNameOf(site, id, name),
     limit: { context, output: output ?? 0 },
     tool_call: true,
     attachment: !textOnly(site, id),
@@ -5708,10 +5817,11 @@ function configModels(site) {
 }
 
 function modelOf(site, provider, m) {
+  const publicId = publicIdOf(site, m.id)
   return {
-    id: m.id,
+    id: publicId,
     providerID: provider.id,
-    name: m.name,
+    name: publicNameOf(site, m.id, m.name),
     api: { id: m.id, url: nativeOf(site, m.id) ? apiMessages(site) : api(site), npm: nativeOf(site, m.id) ? NPM_MESSAGES : NPM },
     status: "active",
     headers: {},
@@ -6525,7 +6635,7 @@ function makePlugin(site) {
     if (!want || !ms) return ms
     for (const [id, name, context, efforts, output] of site.models) {
       if (!want.has(id) || ms[id]) continue
-      ms[id] = modelOf(site, provider, { id, name, context, output, efforts, images: true })
+      ms[publicIdOf(site, id)] = modelOf(site, provider, { id, name, context, output, efforts, images: true })
     }
     return ms
   }
@@ -6622,7 +6732,7 @@ function makePlugin(site) {
             return shown(provider.models)
           }
           if (!ms.length && !freeOnly()) return shown(provider.models)
-          return shown(extraOf(provider, withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [m.id, modelOf(site, provider, m)])), provider)))
+          return shown(extraOf(provider, withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [publicIdOf(site, m.id), modelOf(site, provider, m)])), provider)))
         }
         if (auth?.type !== "oauth" || !(auth.access || auth.source)) return shown(provider.models)
         let ms
@@ -6637,7 +6747,7 @@ function makePlugin(site) {
           return shown(provider.models)
         }
         if (!ms.length && !freeOnly()) return shown(provider.models)
-        return shown(extraOf(provider, withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [m.id, modelOf(site, provider, m)])), provider)))
+        return shown(extraOf(provider, withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [publicIdOf(site, m.id), modelOf(site, provider, m)])), provider)))
       },
     },
     auth: {
@@ -6755,6 +6865,18 @@ function makePlugin(site) {
             let chat, changed, names
             ;({ body, chat, changed, names } = prepared(body, native))
             if (native) names = {}
+            // Public ids are aligned to the 1214 fingerprint; the vendor is
+            // still asked with its original id. Public, old alias and api.id
+            // all resolve to the same upstream id.
+            const askedModel = !native && typeof chat?.model === "string" ? chat.model : ""
+            const publicModel = askedModel ? publicIdOf(site, upstreamIdOf(site, askedModel)) : ""
+            if (askedModel) {
+              const upstream = upstreamIdOf(site, askedModel)
+              if (upstream !== chat.model) {
+                chat.model = upstream
+                changed = true
+              }
+            }
             if (dshOff() && hideDsh(chat)) changed = true
             // the switch is checked before anything is sent: a model not
             // free, or one whose price can't be read, never reaches
@@ -6971,7 +7093,8 @@ function makePlugin(site) {
             const keptFor = extraConv ? extraScope(site, a, model, extraConv) : ""
             const relayed = async () => {
               const r = await renamed(res, names)
-              return unsaid(offered ? await undsml(r, site) : r)
+              const cleaned = unsaid(offered ? await undsml(r, site) : r)
+              return native ? cleaned : await echoed(cleaned, publicModel)
             }
             const told = native ? res : coalesced(await extraKept(await relayed(), keptFor), FLUSH_MS, extraTap(keptFor))
             // the ids are the ones the chat went with, after any renewal
@@ -7367,4 +7490,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }

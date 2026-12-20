@@ -209,6 +209,37 @@ function publicNameOf(site, rawId, fallback) {
   return PUBLIC_MODEL_NAMES[site.id]?.[rawId] ?? fallback
 }
 
+// Upstream fork catalog rules: skip entries the vendor marks unavailable for
+// this account, and expose a compact context tag beside the model.
+function modelMarkedUnavailable(d) {
+  if (!d || typeof d !== "object") return false
+  if (d.disabled === true) return true
+  for (const k of ["enabled", "available", "visible", "show", "access"]) {
+    if (d[k] === false) return true
+  }
+  for (const v of [d.status, d.availability, d.accessStatus]) {
+    if (typeof v === "string" && /^(disabled|unavailable|inactive|hidden|blocked|forbidden)$/i.test(v)) return true
+  }
+  if (d.presentation && d.presentation.visible === false) return true
+  const tags = [...(Array.isArray(d.tags) ? d.tags : []), d.tag].filter((x) => typeof x === "string").flatMap((x) => x.split(/[,\s]+/))
+  return tags.some((x) => /^(vip|lock|locked|pay|paid|premium|disabled|unavailable)$/i.test(x))
+}
+function upstreamTagOf(d) {
+  const tags = [...(Array.isArray(d?.tags) ? d.tags : []), d?.tag].filter((x) => typeof x === "string")
+  const keep = []
+  for (const raw of tags) for (const t of raw.split(/[,，]/).map((x) => x.trim()).filter(Boolean)) {
+    if (/^\d+(\.\d+)?k$/i.test(t) || /^(vip|lock|locked|pay|paid|premium|disabled|unavailable|chat|custom)$/i.test(t)) continue
+    if (!keep.includes(t)) keep.push(t)
+  }
+  return keep.join(" · ")
+}
+function contextTagOf(context, upstream = "") {
+  if (!(typeof context === "number" && context > 0)) return upstream
+  const base = context < 1_000_000 ? `${Math.round(context / 1000)}K` : ""
+  if (base && upstream) return `${base} · ${upstream}`.slice(0, 16).trim()
+  return (base || upstream).slice(0, 16).trim()
+}
+
 // textOnly says whether site drops the images sent to model, whatever its
 // config says. On 2026-10-13, with a real WorkBuddy AI account (Yirasumi on
 // Discord), www.workbuddy.ai's /v3/config marked every model
@@ -5805,7 +5836,8 @@ function variants(efforts) {
 function configModels(site) {
   return Object.fromEntries(site.models.map(([id, name, context, efforts, output]) => [publicIdOf(site, id), {
     name: publicNameOf(site, id, name),
-    limit: { context, output: output ?? 0 },
+    limit: { context: context >= 1_000_000 ? 1_000_000 : context, output: output ?? 0 },
+    ...(context && context < 1_000_000 ? { tag: contextTagOf(context).slice(0, 16) } : {}),
     tool_call: true,
     attachment: !textOnly(site, id),
     modalities: { input: textOnly(site, id) ? ["text"] : ["text", "image"], output: ["text"] },
@@ -5839,6 +5871,7 @@ function modelOf(site, provider, m) {
     },
     release_date: "",
     variants: variants(m.efforts),
+    ...(m.tag ? { tag: String(m.tag).slice(0, 16) } : {}),
     // magpie's own: served at no cost to the plan's credits
     free: !!m.free,
     // magpie's own: the credits a request costs, as a multiple (0: none)
@@ -6016,10 +6049,14 @@ async function liveModels(site, a) {
   const out = []
   const seen = new Set()
   const add = (id, d) => {
+    if (modelMarkedUnavailable(d)) return
     seen.add(id)
     const m = { id, name: d?.name || id }
     if (d) {
-      m.context = d.maxInputTokens
+      const rawContext = Number(d.maxInputTokens)
+      m.context = Number.isFinite(rawContext) && rawContext >= 1_000_000 ? 1_000_000 : d.maxInputTokens
+      const tag = contextTagOf(m.context, upstreamTagOf(d))
+      if (tag) m.tag = tag
       m.output = d.maxOutputTokens
       m.images = d.supportsImages === true && !textOnly(site, id)
       Object.assign(m, priceOf(d, cfg.modelPromotions))
@@ -7490,4 +7527,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }

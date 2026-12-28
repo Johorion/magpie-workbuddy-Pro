@@ -26,9 +26,19 @@ const EARLY_MS = 60 * 1000 // a token this close to its end is refreshed before 
 const LEAD_MS = 5 * 60 * 1000 // and this close, magpie renews it ahead of time (auth.refresh)
 const AHEAD_MS = 10 * 86400 * 1000 // a sign-in this near its end is renewed before a request: its access token lives 28 days, its refresh token 30
 const LONG_MS = 2 * AHEAD_MS // a token minted to live this long takes AHEAD_MS; a shorter one keeps EARLY_MS, so a renewal never renews again at once
-const AGED_MS = 86400 * 1000 // and a long-lived sign-in whose access token is this old is renewed before a request too, as WorkBuddy's own app renews its sign-in each time it starts: each refresh gives a new refresh token with a new window, so a sign-in in use never comes near its end (plugins#1598)
+const AGED_MS = 86400 * 1000 // and a long-lived sign-in whose access token is this old is renewed before a request too, as WorkBuddy's own app renews its sign-in a day after its last renewal, at start too once that day is past (5.12.5's scheduleRefreshSession): each refresh gives a new refresh token with a new window, so a sign-in in use never comes near its end (plugins#1598)
+// one sign-in of a build is renewed for its age each this long. magpie reads
+// every account's models and usage at its start, so all those a day old were
+// renewed in one second: five accounts of plugins#2156 whose tokens bore the
+// same iat were all revoked within a day. Not proven to be why.
+const AGED_GAP_MS = 5 * 60 * 1000
 const AHEAD_RETRY_MS = 60 * 1000 // a failed ahead renewal waits this, doubled for each failure in a row
 const AHEAD_RETRY_MOST = 30 * 60 * 1000
+// a refresh refused in words that don't say the sign-in is gone
+// (signInUnsure) is asked again after AHEAD_RETRY_MS's waits, and given up
+// after this many of the same words in a row, about half an hour
+const UNSURE_MOST = 6
+const retryWait = (n) => Math.min(AHEAD_RETRY_MS * 2 ** (n - 1), AHEAD_RETRY_MOST)
 const KEEP_RENEWED_MS = 60 * 1000 // how long a refresh's result answers for the old refresh token
 // the waits, one after another, for a save another process of magpie's may
 // be making when WorkBuddy turned a refresh token away as spent: the two
@@ -446,15 +456,33 @@ function claimsOf(token) {
 }
 
 // ahead is whether a is renewed before a request while its access token
-// still has AHEAD_MS left, or once it is AGED_MS old. magpie renews only within refreshLead of the
-// end, and its host clamps that to a day (host.js leadOf), by when the
-// 30-day refresh token can already have ended. Desktop's sign-in is never
-// renewed ahead: its refresh token is the app's too, and spending it early
-// signs the app out (README: the app's file is read again instead).
+// still has AHEAD_MS left, or once it is AGED_MS old. magpie renews only
+// within refreshLead of the end, and its host clamps that to a day (host.js
+// leadOf), by when the 30-day refresh token can already have ended.
+// Desktop's sign-in is never renewed ahead: its refresh token is the app's
+// too, and spending it early signs the app out (README: the app's file is
+// read again instead).
 function ahead(a) {
   if (!refreshable(a) || a.source === "desktop") return false
   const left = (a.expires ?? 0) - Date.now()
   return left > 0 && lifeOf(a) >= LONG_MS && (left <= AHEAD_MS || ageOf(a) >= AGED_MS)
+}
+
+// aged is whether a, which is to be renewed ahead, is so for its age alone:
+// its end isn't near, and any later use will do.
+const aged = (a) => (a.expires ?? 0) - Date.now() > AHEAD_MS
+
+// agedTurns is, by site, the sign-in last let through to be renewed for
+// its age, and until when the others wait (AGED_GAP_MS). They lose
+// nothing: their tokens have weeks left, and their next use after it
+// renews them. The one whose turn it is goes on: its requests share the
+// renewal under way rather than going out with the token it replaces.
+const agedTurns = new Map()
+function agedTurn(site, key) {
+  const t = agedTurns.get(site.id)
+  if (t && t.until > Date.now()) return t.key === key
+  agedTurns.set(site.id, { key, until: Date.now() + AGED_GAP_MS })
+  return true
 }
 
 // renewing is each refresh under way, by site and the refresh token it
@@ -463,32 +491,121 @@ function ahead(a) {
 // takes that rather than spending it again.
 const renewing = new Map()
 const renewed = new Map()
+const failed = new Map()
 
 // refusedRefresh is each refresh token WorkBuddy turned away
 // (refreshRefused), by site and the token, with the error it gave and,
-// once a request's 401 led to it (reissued), the access token refused
-// with it. A revoked sign-in stays revoked: spent again, the refresh token
-// is refused again, and every request magpie still routes to the account
-// sent its chat (megabytes) and spent the dead token once more, 2 to 4
-// seconds a try before the next account (plugins#2156: one account tried
-// at 21:13, 21:58 and 22:10 after its 12153 at 19:36, and four requests at
-// once each spending another's). Such a token is not spent again, and a
-// request with that access token is answered as signed out unsent. A new
-// sign-in has other tokens, and isn't held by this.
+// once a request's 401 led to it (reissued) or the refusal itself said the
+// sign-in is gone (signInGone), the access token refused with it. A
+// revoked sign-in stays revoked: spent again, the refresh token is refused
+// again, and every request magpie still routes to the account sent its
+// chat (megabytes) and spent the dead token once more, 2 to 4 seconds a
+// try before the next account (plugins#2156: one account tried at 21:13,
+// 21:58 and 22:10 after its 12153 at 19:36, and four requests at once each
+// spending another's). Such a token is not spent again, and a request with
+// that access token is answered as signed out unsent. A new sign-in has
+// other tokens, and isn't held by this.
 const refusedRefresh = new Map()
 const refusedKey = (site, refresh) => site.id + "\n" + refresh
+const refusedSaid = (e) => String(e?.said ?? e?.message ?? e).slice(0, 300)
+const refusedWhy = (e) => `it refused the refresh token too (${refusedSaid(e)})`
 function refusedOnce(site, a, e) {
   if (!a?.refresh) return
   const k = refusedKey(site, a.refresh)
-  refusedRefresh.set(k, { ...refusedRefresh.get(k), e })
+  const was = refusedRefresh.get(k)
+  // when WorkBuddy first turned it away: a known refusal said again (renew's,
+  // from this map or the state file) keeps the first one's time
+  const held = { ...was, e, at: was?.at || e?.heldAt || Date.now() }
+  if (signInGone(e)) {
+    // WorkBuddy's word that the sign-in can't come back: the next request
+    // is answered signed out without spending the token again, and the
+    // account is kept out of magpie's polling across a restart too.
+    if (a.access) held.access = a.access
+    held.why = refusedWhy(e)
+    keepInvalid(site, a, refusedSaid(e), held.at)
+  }
+  refusedRefresh.set(k, held)
   if (refusedRefresh.size > 64) refusedRefresh.delete(refusedRefresh.keys().next().value)
 }
-// refusedSignIn is why a, a stored sign-in, is known refused: its access
-// token was refused and its refresh token turned away; undefined when not.
+
+// unsure is each refresh token WorkBuddy refused without saying that the
+// sign-in is gone (signInUnsure), by site and the token: how many times in
+// a row (n), how many of them in the same words (same), and until when it
+// isn't asked again. The sign-in isn't marked and nothing is let go:
+// 12153 is WorkBuddy's code for "the refresh failed" whatever the reason
+// behind it, and one that was only passing signed the account out until
+// the user signed in again (0.2.89).
+const unsure = new Map()
+const unsureWords = (e) => String(e?.said ?? e?.message ?? e).toLowerCase().replace(/[0-9a-f-]*\d[0-9a-f-]*/g, "#")
+function unsureRefused(key, e) {
+  const was = unsure.get(key)
+  const words = unsureWords(e)
+  const n = (was?.n ?? 0) + 1
+  const same = was?.words === words ? was.same + 1 : 1
+  unsure.delete(key)
+  if (same >= UNSURE_MOST || n >= 2 * UNSURE_MOST) {
+    e.givenUp = n
+    refusedRefresh.set(key, { e, at: was?.at ?? Date.now() })
+    return
+  }
+  unsure.set(key, { n, same, words, e, at: was?.at ?? Date.now(), until: Date.now() + retryWait(n) })
+  if (unsure.size > 64) unsure.delete(unsure.keys().next().value)
+}
+function unsureWaiting(key) {
+  const h = unsure.get(key)
+  return h && h.until > Date.now() ? h : undefined
+}
+
+// saidAgain is a refusal told to a renewal that asked nothing itself, with
+// what is known of it (of).
+const saidAgain = (e, of) => Object.assign(new WBError(e.message, e.code, e.status, e.said), { givenUp: e.givenUp }, of)
+
+// stampOf is ms as this computer's clock reads it, with its offset from
+// UTC: 2026-12-15 19:41:28 +08:00.
+function stampOf(ms) {
+  const d = new Date(ms)
+  const p = (n) => String(n).padStart(2, "0")
+  const off = -d.getTimezoneOffset()
+  const sign = off < 0 ? "-" : "+"
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} ${sign}${p(Math.floor(Math.abs(off) / 60))}:${p(Math.abs(off) % 60)}`
+}
+
+// unsentWhy is why, WorkBuddy's first refusal of a sign-in, said as the
+// answer this plugin gives a later request without sending it.
+const unsentWhy = (why, at, givenUp) =>
+  `${why}${at ? `, first at ${stampOf(at)}` : ""}; not sent to WorkBuddy: this account is held signed out until it is signed in again${givenUp ? " or magpie restarts" : ""}`
+
+// whose names a sign-in in magpie's log: the head of its key in the state
+// file (invalidKey, a hash of the account), so the lines of one account
+// are told from another's with no account id or token in them, and how old
+// its access token is.
+function whose(a) {
+  const age = ageOf(a)
+  const named = invalidKey(a).slice(0, 8)
+  return `${named ? `sign-in ${named}, ` : ""}its access token ${age ? `issued ${(age / 3600_000).toFixed(1)} h ago` : "names no time of issue"}`
+}
+
+// renewalSaid puts a renewal, or a failure of one, in magpie's log, with
+// why it was made (said.why) and whose sign-in it was (whose): no account
+// id or token.
+function renewalSaid(site, said, what, a, level = "info") {
+  try {
+    const r = said?.client?.app?.log?.({ body: { service: site.id, level, message: `${what} (${said.why}; ${whose(a)})` } })
+    r?.catch?.(() => {})
+  } catch {}
+}
+
+// refusedSignIn is why a, a stored sign-in, is known refused: its refresh
+// token turned away and WorkBuddy's word that it is gone, or the same kept
+// across a restart, worded as an answer given unsent (unsentWhy).
+// undefined when not.
 function refusedSignIn(site, a) {
   if (!a?.refresh || !a.access || a.source === "desktop" || a.source === "key") return undefined
   const r = refusedRefresh.get(refusedKey(site, a.refresh))
-  return r?.access === a.access ? r.why : undefined
+  if (r?.access === a.access) return unsentWhy(r.why, r.at, r.e?.givenUp)
+  const kept = invalidAt(site, a)
+  if (kept) return unsentWhy(`it refused the refresh token too (${kept.reason || "WorkBuddy refused it"})`, kept.at)
+  return undefined
 }
 
 // aheadHeld is each sign-in whose ahead renewal failed, by site and the
@@ -500,7 +617,7 @@ const aheadHeld = new Map()
 const aheadKey = (site, a) => site.id + "\n" + a.refresh
 function aheadFailed(key) {
   const n = (aheadHeld.get(key)?.n ?? 0) + 1
-  aheadHeld.set(key, { n, until: Date.now() + Math.min(AHEAD_RETRY_MS * 2 ** (n - 1), AHEAD_RETRY_MOST) })
+  aheadHeld.set(key, { n, until: Date.now() + retryWait(n) })
 }
 function aheadWaiting(key) {
   const h = aheadHeld.get(key)
@@ -521,30 +638,75 @@ function refreshable(a) {
 // the sign-in as stored is read again, and one another host renewed and
 // saved meanwhile is taken rather than spent again. magpie's auth.refresh
 // (refreshed) holds the lock already and passes no client.
-function renew(site, a, save, client) {
+function renew(site, a, save, client, said) {
   const key = site.id + "\n" + a.refresh
   const refused = refusedRefresh.get(key)
-  if (refused) return Promise.reject(Object.assign(new WBError(refused.e.message, refused.e.code, refused.e.status, refused.e.said), { known: true }))
+  if (refused) return Promise.reject(saidAgain(refused.e, { known: true, heldAt: refused.at, signIn: signInGone(refused.e) ? "expired" : undefined }))
+  // a sign-in WorkBuddy said is gone before this process started: kept in
+  // the state file, and not spent again
+  const kept = invalidAt(site, a)
+  if (kept) {
+    const why = kept.reason || "WorkBuddy refused this sign-in"
+    return Promise.reject(Object.assign(new WBError(`WorkBuddy: ${why}`, 12153, 401, why), { known: true, heldAt: kept.at, signIn: "expired" }))
+  }
   const done = renewed.get(key)
   if (done && Date.now() - done.at < KEEP_RENEWED_MS) return Promise.resolve(merged(a, done.next))
   const r = renewing.get(key)
   if (r) return r.then((next) => merged(a, next))
-  if (!client) return spend(site, a, save, key).then((next) => merged(a, next))
+  // refused a moment ago in words that don't say the sign-in is gone:
+  // asked again after its wait
+  const waits = unsureWaiting(key)
+  if (waits) return Promise.reject(saidAgain(waits.e, { held: true }))
+  if (!client) return spend(site, a, save, key, said).then((next) => merged(a, next))
+  const failures = failed.get(key)?.n ?? 0
   // the spend is shared (renewing) only once the lock is held: magpie's
   // own renewal, holding it, then never waits on one waiting for it
   return inLock(client, site, async (stored) => {
-    // stored holds a token this host spent itself when its save failed
-    // (unsavedSignIns): a is newer then, and stored isn't taken
-    const spentHere = (r) => unsavedSignIns.has(site.id + "\n" + r) || renewed.has(site.id + "\n" + r)
-    if (stored?.type === "oauth" && stored.access && stored.refresh && stored.refresh !== a.refresh && !spentHere(stored.refresh)) return merged(a, stored)
+    // stored holds a token another host renewed and saved meanwhile, or one
+    // this host spent itself when its save failed (unsavedSignIns): only a
+    // sign-in that expires later than a is taken, never an older one
+    const b = heldNewer(a, stored)
+    if (b !== a) {
+      rememberRenewed(key, b)
+      renewalSaid(site, said, `the ${site.name} sign-in saved since was taken, nothing was spent`, a)
+      return b
+    }
     const done = renewed.get(key)
     if (done && Date.now() - done.at < KEEP_RENEWED_MS) return merged(a, done.next)
-    return merged(a, await spend(site, a, save, key))
+    // refused while this one waited for the lock: that is its answer too.
+    // Six requests at once each spent the refused token again in turn.
+    const now = failed.get(key)
+    if (now && now.n !== failures) throw saidAgain(now.e, { shared: true })
+    return merged(a, await spend(site, a, save, key, said))
   })
 }
 
+// heldNewer is a, or the stored sign-in (held) when it is this account's
+// and expires later than a: a renewal another host made meanwhile is taken
+// as is rather than spending a's refresh token again. A record that expires
+// earlier is not adopted: a's save failed while the store still holds the
+// sign-in before it, and adopting that one would send a spent token again.
+function heldNewer(a, held) {
+  if (held?.type !== "oauth" || !held.access) return a
+  if (held.uid && a.uid && held.uid !== a.uid) return a
+  const sameTokens = held.access === a.access && (!held.refresh || held.refresh === a.refresh)
+  if (sameTokens) return a
+  const heldExpires = Number(held.expires) || 0
+  const aExpires = Number(a.expires) || 0
+  return heldExpires > aExpires ? { ...a, ...held } : a
+}
+
+// rememberRenewed keeps what a refresh (or the lock's stored sign-in) gave,
+// bounded and swept like the replay table it is.
+function rememberRenewed(key, next) {
+  const at = Date.now()
+  renewed.set(key, { next, at })
+  for (const [k, v] of renewed) if (at - v.at >= KEEP_RENEWED_MS) renewed.delete(k)
+  if (renewed.size > 256) renewed.delete(renewed.keys().next().value)
+}
+
 // spend is renew's refresh of a, one at a time per refresh token.
-function spend(site, a, save, key) {
+function spend(site, a, save, key, said) {
   let r = renewing.get(key)
   if (!r) {
     r = (async () => {
@@ -554,12 +716,20 @@ function spend(site, a, save, key) {
         "X-Domain": domainOf(site, a),
         ...enterpriseHeaders(a),
       }, {}).catch((e) => {
-        if (refreshRefused(e)) refusedOnce(site, a, e)
+        if (e instanceof WBError) {
+          const n = (failed.get(key)?.n ?? 0) + 1
+          failed.delete(key)
+          failed.set(key, { n, e })
+          if (failed.size > 256) failed.delete(failed.keys().next().value)
+          if (signInUnsure(e)) unsureRefused(key, e)
+        }
         throw e
       })
+      unsure.delete(key)
       if (!got?.accessToken) throw Object.assign(new Error("WorkBuddy gave no refreshed token"), { bare: true })
       const next = merge(a, got)
-      renewed.set(key, { next, at: Date.now() })
+      rememberRenewed(key, next)
+      renewalSaid(site, said, `renewed the ${site.name} sign-in: ${next.access === a.access ? "the same" : "a new"} access token, ${next.refresh === a.refresh ? "the same" : "a new"} refresh token`, a)
       // saved only when WorkBuddy gave another token: a refresh that hands
       // back the same one changes nothing worth a save, and a save in a
       // models listing has magpie read every sign-in again (plugins#1670)
@@ -588,7 +758,17 @@ async function inLock(client, site, fn) {
     })
   } catch (e) {
     if (ran) throw e
+    // the lock failed before fn ran (another process is renewing the
+    // account, or the stored sign-in can't be read): never fall back to
+    // spending the refresh token outside the lock — WorkBuddy spends it
+    // once and revokes the whole sign-in on a second spend (plugins#2156)
+    throw Object.assign(
+      new Error(`renewal lock not taken (${redactText(e?.said ?? e?.message ?? e)}); not renewed this time, the sign-in is kept`),
+      { locked: true },
+    )
   }
+  // a lock offered but never calling fn is an old magpie's stub: the old
+  // path, as if there were no lock
   return ran ? out : fn(undefined)
 }
 
@@ -656,12 +836,27 @@ function unsavedFor(site, a) {
   return next && { next, keys }
 }
 
+// savedElsewhere is a browser sign-in another process saved meanwhile, read
+// again through getAuth: now, or over the settle waits when survey is true
+// for a save still being written (plugins#1909). not are access tokens it
+// can't be: the request's first one and the one already tried. null when
+// none is there.
+async function savedElsewhere(getAuth, not, survey = false) {
+  if (typeof getAuth !== "function") return null
+  for (const ms of survey ? [0, ...SETTLE_MS] : [0]) {
+    if (ms) await sleep(ms)
+    const now = await getAuth().catch(() => null)
+    if (now?.type === "oauth" && now.source !== "desktop" && now.access && !not.includes(now.access)) return now
+  }
+  return null
+}
+
 // fresh is the sign-in with an access token that isn't about to end:
 // refreshed (and saved) when it is, or when it comes near the end of a
 // long-lived sign-in's life (ahead). A refresh that fails, or a refresh
 // token that has ended, leaves the access token there is. Its failures
 // are worded as the built-in's (wbFresh), "WorkBuddy" on both sites.
-async function fresh(site, client, a) {
+async function fresh(site, client, a, getAuth) {
   // a renewal whose save failed: gone on with, and saved now, the store
   // still holding the token it spent
   const unsaved = client && a?.source !== "desktop" ? unsavedFor(site, a) : undefined
@@ -671,14 +866,28 @@ async function fresh(site, client, a) {
   }
   const early = !stale(a)
   const key = aheadKey(site, a)
+  // WorkBuddy said this sign-in is gone (refusedSignIn): no spent refresh
+  // token, and no request. Before it is held against the account, the
+  // store is read again (waiting for a save in progress): another process
+  // may have saved a newer sign-in since the refusal.
+  const known = refusedSignIn(site, a)
+  if (known) {
+    const saved = await savedElsewhere(getAuth, [a.access], true)
+    if (saved) return await fresh(site, client, saved, getAuth)
+    throw Object.assign(new Error(`WorkBuddy token refresh: ${known}`), { signIn: "expired", known: true, why: known })
+  }
   if (early && !ahead(a)) return a
-  if (early && aheadWaiting(key)) return a
+  // (nor while one refused waits, or once it was given up: the access token
+  // still works)
+  if (early && (aheadWaiting(key) || unsureWaiting(key) || refusedRefresh.get(key)?.e.givenUp)) return a
+  if (early && aged(a) && !agedTurn(site, key)) return a
   if (!refreshable(a)) {
     if (a.access) return a
     throw new Error("this WorkBuddy account is signed out; sign in again")
   }
   try {
-    const next = await renew(site, a, (next) => saveRenewed(site, client, next, a.refresh), client)
+    const why = !early ? "near its end" : aged(a) ? "a day old" : "ahead of its end"
+    const next = await renew(site, a, (next) => saveRenewed(site, client, next, a.refresh), client, { client, why })
     // an ahead renewal that gave the same access token back renewed
     // nothing: it is held as a failed one is, so the next use (a listing
     // of models, a request) doesn't ask WorkBuddy again at once
@@ -686,15 +895,38 @@ async function fresh(site, client, a) {
     else aheadHeld.delete(key)
     return next
   } catch (e) {
-    if (early) aheadFailed(key)
+    if (signInGone(e) && a.source !== "desktop") {
+      // WorkBuddy's word that the sign-in can't come back. Without a lock
+      // another process may have spent the same refresh token and be
+      // saving what it got (plugins#1909): read the store again before
+      // marking it gone, and go on with the renewal it saved.
+      const saved = await savedElsewhere(getAuth, [a.access], true)
+      if (saved) return await fresh(site, client, saved, getAuth)
+      // it is marked (refusedOnce), so no wait asks the dead token again and
+      // its next request is answered signed out unsent. A desktop sign-in is
+      // the app's: its file is read again, and it is never marked.
+      refusedOnce(site, a, e)
+      // a refusal known before (renew spent nothing) is no new word from
+      // WorkBuddy: neither app.log nor the answer says it as one
+      if (e?.known || e?.shared) throw Object.assign(new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`), { signIn: "expired", known: true, why: unsentWhy(refusedWhy(e), refusedRefresh.get(refusedKey(site, a.refresh))?.at ?? e.heldAt) })
+      await goneSaid(site, client, e, early)
+      throw Object.assign(new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`), { signIn: "expired", known: true, why: refusedWhy(e) })
+    }
+    // one told what is known (nothing was asked) is no new failure
+    const told = e?.held || e?.known || e?.shared
+    if (early && !told) aheadFailed(key)
     if (a.access) {
-      await keptSaid(site, client, e, early)
+      if (!told) await keptSaid(site, client, e, early)
       return a
     }
     if (e?.bare) throw e
-    throw new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`)
+    throw Object.assign(new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`), e?.givenUp ? { signIn: "expired" } : {})
   }
 }
+
+// givenUpSaid is what is said of a refresh token not asked for any more
+// (unsureRefused).
+const givenUpSaid = (e) => `not tried again until it is signed in again or magpie restarts: WorkBuddy refused it ${e.givenUp} times in a row without saying the sign-in is gone`
 
 // keptSaid puts a renewal that failed, its access token gone on with, in
 // magpie's log: unsaid, a sign-in that couldn't be renewed for days (a
@@ -705,16 +937,28 @@ async function keptSaid(site, client, e, early) {
   const net = e?.cause?.code ?? e?.code
   const why = `${e?.message ?? e}${!(e instanceof WBError) && typeof net === "string" && !String(e?.message).includes(net) ? ` (${net})` : ""}`
   const when = early ? "ahead of its end" : "near its end"
-  const next = early ? "tried again after a wait" : "tried again at the next request"
+  const next = e?.givenUp ? givenUpSaid(e) : early || signInUnsure(e) ? "tried again after a wait" : "tried again at the next request"
   try {
     await client?.app?.log?.({ body: { service: site.id, level: "warn", message: `renewing the ${site.name} sign-in ${when} failed: ${why}; its current access token is kept, and renewal is ${next}` } })
+  } catch {}
+}
+
+// goneSaid puts WorkBuddy's word that a sign-in is gone in magpie's log,
+// with its reason and no token: the account is marked, and signing in again
+// is the only way back.
+async function goneSaid(site, client, e, early) {
+  const net = e?.cause?.code ?? e?.code
+  const why = `${e?.message ?? e}${!(e instanceof WBError) && typeof net === "string" && !String(e?.message).includes(net) ? ` (${net})` : ""}`
+  const when = early ? "ahead of its end" : "near its end"
+  try {
+    await client?.app?.log?.({ body: { service: site.id, level: "warn", message: `renewing the ${site.name} sign-in ${when} failed: ${why}; WorkBuddy said the sign-in is gone, so it is marked and its requests are answered signed out until it is signed in again` } })
   } catch {}
 }
 
 // refreshed is what magpie's auth.refresh gives for a browser sign-in:
 // the fields a refresh changed, nothing when there's nothing to renew.
 // magpie saves them itself.
-async function refreshed(site, auth) {
+async function refreshed(site, auth, client) {
   if (auth?.type !== "oauth" || auth.source === "desktop" || !auth.access || !auth.refresh) return undefined
   // a refresh token that has ended is said plainly, never as signIn
   // "expired": the built-in never marked a WorkBuddy account
@@ -724,12 +968,19 @@ async function refreshed(site, auth) {
   const unsaved = unsavedFor(site, auth)
   let next = unsaved && merged(auth, unsaved.next)
   if (unsaved) for (const k of unsaved.keys) unsavedSignIns.delete(k)
+  // WorkBuddy said this sign-in is gone: magpie is told so (signIn), rather
+  // than trying the dead refresh token
+  const known = refusedSignIn(site, next ?? auth)
+  if (known) throw Object.assign(new Error(`WorkBuddy token refresh: ${known}`), { signIn: "expired" })
   if (!next || (next.expires && next.expires - Date.now() <= LEAD_MS)) {
     const a = next ?? auth
     if (!refreshable(a)) throw new Error("this WorkBuddy account is signed out; sign in again")
     try {
-      next = await renew(site, a)
+      next = await renew(site, a, undefined, undefined, { client, why: "magpie's own renewal near its end" })
     } catch (e) {
+      if (refreshRefused(e)) refusedOnce(site, a, e)
+      if (signInGone(e) && e?.known) throw Object.assign(new Error(`WorkBuddy token refresh: ${unsentWhy(refusedWhy(e), refusedRefresh.get(refusedKey(site, a.refresh))?.at ?? e.heldAt)}`), { signIn: "expired" })
+      if (signInGone(e)) throw Object.assign(new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`), { signIn: "expired" })
       if (e?.bare) throw e
       throw new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`)
     }
@@ -1072,6 +1323,100 @@ function dropOffline(map, site, id) {
   saveState((s) => {
     const o = s.sites[site]?.offline
     if (o && typeof o === "object" && !Array.isArray(o)) delete o[id]
+  })
+}
+
+// INVALID_KEEP is how many refused sign-ins a site's state file holds.
+const INVALID_KEEP = 64
+
+// invalidKey names an account's sign-in in the state file: its uid and
+// enterprise (the two that make one WorkBuddy account), hashed so the file
+// holds no account id. "" for a desktop sign-in, a key, or one with no uid:
+// none of those is marked. The same account signed in again keeps the key;
+// another sign-in's tokens are told apart by tokenDigest.
+function invalidKey(a) {
+  if (!a || typeof a !== "object" || a.source === "desktop" || a.source === "key") return ""
+  if (typeof a.uid !== "string" || !a.uid || a.uid.startsWith("anonymous_")) return ""
+  const ent = typeof a.enterpriseId === "string" ? a.enterpriseId.trim() : ""
+  return createHash("sha256").update(`sign-in\n${a.uid}\n${ent}`).digest("hex")
+}
+
+// tokenDigest is the tokens a refused sign-in was refused with, hashed: a
+// sign-in saved since (another access or refresh token) has another digest,
+// and the mark is not about it.
+function tokenDigest(a) {
+  return createHash("sha256").update(`${a?.access ?? ""}\n${a?.refresh ?? ""}`).digest("hex")
+}
+
+// siteId is a site's id, whether the site or its id is given: the state
+// file keeps a site's things under its id.
+const siteId = (site) => (typeof site === "string" ? site : site?.id ?? "")
+
+// invalidKept is a site's refused sign-ins as its state file holds them.
+function invalidKept(site) {
+  const o = STATE.sites[siteId(site)]?.invalid
+  return o && typeof o === "object" && !Array.isArray(o) ? o : {}
+}
+
+// invalidAt is why a, the stored sign-in, is one WorkBuddy refused and
+// can't be renewed ({ at, reason }), or undefined when it isn't marked or
+// the mark is of other tokens (a sign-in saved since). A mark of the old
+// tokens is dropped: signing in again clears it.
+function invalidAt(site, a) {
+  const key = invalidKey(a)
+  if (!key) return undefined
+  const held = invalidKept(site)[key]
+  if (!held || typeof held !== "object" || Array.isArray(held)) return undefined
+  if (held.tokens !== tokenDigest(a)) {
+    if (typeof held.tokens === "string") dropInvalid(site, key)
+    return undefined
+  }
+  const reason = typeof held.reason === "string" ? held.reason : ""
+  // one marked by a version before 0.2.89 (no gone) for its code alone, in
+  // words that don't say the sign-in is gone: its tokens are tried again
+  if (reason && held.gone !== true && !GONE_WORDS.test(reason)) {
+    dropInvalid(site, key)
+    return undefined
+  }
+  return { at: typeof held.at === "number" ? held.at : 0, reason }
+}
+
+// keepInvalid marks a's sign-in in the state file: when WorkBuddy refused
+// its tokens, and why, no token. It is read again at the next start
+// (invalidAt), so an account WorkBuddy signed out isn't tried again after
+// an update or a restart. The file keeps INVALID_KEEP entries at most; a
+// malformed entry is ignored by invalidAt, not copied again.
+function keepInvalid(site, a, reason, at = Date.now()) {
+  // no file to keep it in (a test run's own, unless one is named): the
+  // run's refusedRefresh holds it while this process lives
+  if (!STATE_FILE) return
+  const key = invalidKey(a)
+  if (!key) return
+  const held = { at, reason: String(reason ?? "").slice(0, 300), tokens: tokenDigest(a), gone: true }
+  const id = siteId(site)
+  const own = (STATE.sites[id] ??= {})
+  const was = invalidKept(id)
+  own.invalid = Object.fromEntries(
+    [...Object.entries(was).filter(([k, v]) => k !== key && v && typeof v === "object" && !Array.isArray(v)), [key, held]].slice(-INVALID_KEEP),
+  )
+  saveState((s) => {
+    const own = (s.sites[id] ??= {})
+    const was = own.invalid && typeof own.invalid === "object" && !Array.isArray(own.invalid) ? own.invalid : {}
+    const l = Object.entries(was).filter(([k, v]) => k !== key && v && typeof v === "object" && !Array.isArray(v))
+    l.push([key, held])
+    own.invalid = Object.fromEntries(l.slice(-INVALID_KEEP))
+  })
+}
+
+// dropInvalid takes an account's mark off the file: its tokens are ones
+// that were saved since (a sign in again), or the mark was of older ones.
+function dropInvalid(site, key) {
+  const id = siteId(site)
+  const own = STATE.sites[id]
+  if (own?.invalid && typeof own.invalid === "object" && !Array.isArray(own.invalid)) delete own.invalid[key]
+  saveState((s) => {
+    const o = s.sites[id]?.invalid
+    if (o && typeof o === "object" && !Array.isArray(o)) delete o[key]
   })
 }
 
@@ -3787,7 +4132,7 @@ function otherSite(site, a) {
 // token (an access token alone is kept while it lasts), and the account
 // looked up — the one the file names, else the one WorkBuddy's account
 // list has it signed in to.
-async function importSignIns(site, texts) {
+async function importSignIns(site, texts, client) {
   const results = []
   for (const text of texts) {
     for (const got of signInsIn(text)) {
@@ -3801,8 +4146,20 @@ async function importSignIns(site, texts) {
       try {
         const other = otherSite(site, a)
         if (other) throw new Error(`this is a ${other} sign-in; import it under ${other}`)
-        if (refreshable(a)) a = await renew(site, a)
-        else if (!a.access || stale(a)) throw new Error(`the sign-in has ended; sign in to ${site.name} again where it came from`)
+        const known = refusedSignIn(site, a)
+        if (known) throw new Error(`WorkBuddy token refresh: ${known}`)
+        // A still-valid access token is enough to import and verify; spending
+        // the refresh token here would rotate a live sign-in (another client
+        // may still hold the previous token, whose use revokes the family).
+        if (a.access && !stale(a)) {
+        } else if (refreshable(a)) {
+          try {
+            a = await renew(site, a, undefined, client)
+          } catch (e) {
+            if (refreshRefused(e)) refusedOnce(site, a, e)
+            throw e
+          }
+        } else throw new Error(`the sign-in has ended; sign in to ${site.name} again where it came from`)
         let who = got.who
         if (!who?.uid) {
           const list = await call(at(site, a), "GET", "/v2/plugin/accounts", { Authorization: "Bearer " + a.access, "X-Domain": domainOf(site, a), ...enterpriseHeaders(a) })
@@ -3830,8 +4187,8 @@ const desktopHeld = new Map()
 
 // current is the sign-in a stored auth names, fresh: WorkBuddy desktop's,
 // read where it keeps it, or one kept here.
-async function current(site, client, auth) {
-  if (auth?.source !== "desktop") return fresh(site, client, auth)
+async function current(site, client, auth, getAuth) {
+  if (auth?.source !== "desktop") return fresh(site, client, auth, getAuth)
   const d = readDesktop(site)
   if (!d) throw new Error(notDesktop(site))
   const k = site.id + "|" + d.uid
@@ -3975,12 +4332,39 @@ const edgeNotes = new WeakMap()
 // sign-in (magpie's check-in, モモコ on Discord).
 const invalidToken = (res) => res?.status === 401 && /invalid_token/i.test(res.headers.get("www-authenticate") ?? "")
 
-// refreshRefused says e is WorkBuddy turning the refresh token itself
-// away: HTTP 401 with code 12153, "refresh token failed:400 Bad Request:
-// invalid_grant: Invalid refresh token" for a spent or unknown one, or
-// "10000:token format error" (measured 2026-10-23). Anything else (a 5xx,
-// a timeout) says nothing of the sign-in.
-const refreshRefused = (e) => e instanceof WBError && (e.status === 401 || /invalid_grant/i.test(e.message))
+// GONE_WORDS are WorkBuddy's words for a sign-in that can't come back:
+// "refresh token failed:idsvc token: invalid_grant: refresh token revoked
+// (http 401)" in every report of one (plugins#2156, #2228), "12153:refresh
+// token failed:400 Bad Request: invalid_grant: Invalid refresh token" for a
+// token it doesn't know (measured 2026-10-23).
+const GONE_WORDS = /invalid_grant|revoked/i
+
+// refreshRefused says e is WorkBuddy turning the refresh token itself away,
+// not to be asked again: the sign-in is gone (signInGone), or was refused
+// so many times in other words that it was given up (unsureRefused).
+const refreshRefused = (e) => e instanceof WBError && (signInGone(e) || !!e.givenUp)
+
+// signInGone says e is WorkBuddy's word that the sign-in can't be renewed:
+// invalid_grant, or "revoked" with code 12153 or on a 401. The code alone
+// isn't: 12153 is any failed refresh, with the answer of the service behind
+// it in its text, a passing fault's too. Only these words mark the account
+// and answer its requests signed out; anything else is signInUnsure's, or
+// (a 5xx, a timeout, a 429, the network's errors) says nothing of the
+// sign-in and leaves it as it is.
+function signInGone(e) {
+  if (!(e instanceof WBError)) return false
+  if (e.signIn === "expired") return true
+  const said = `${e.said ?? ""} ${e.message ?? ""}`
+  return /invalid_grant/i.test(said) || ((Number(e.code) === 12153 || e.status === 401) && /revoked/i.test(said))
+}
+
+// signInUnsure says e refuses a refresh without saying whether the sign-in
+// is gone: in other words than GONE_WORDS, whatever its code ("10000:token
+// format error", measured 2026-10-23; a front door's bare 401). It is asked
+// again after a wait (unsureRefused). A 5xx, a 408 or a 429 is no refusal,
+// but under 12153 or 10000, which wrap another's answer at any status.
+const signInUnsure = (e) =>
+  e instanceof WBError && !signInGone(e) && ([12153, 10000].includes(Number(e.code)) || (e.status < 500 && ![408, 425, 429].includes(e.status)))
 
 // reissued is the sign-in to send a request WorkBuddy refused a's access
 // token for (401) once more with, before that token's time: WorkBuddy can
@@ -4002,7 +4386,7 @@ const refreshRefused = (e) => e instanceof WBError && (e.status === 401 || /inva
 // renewed here (desktopHeld) is let go, but its refresh token is never
 // spent for a refusal, which would sign the app itself out (see
 // desktopSignIn).
-async function reissued(site, client, getAuth, a, began) {
+async function reissued(site, client, getAuth, a, began, asked = "a request") {
   if (a.source === "desktop") {
     desktopHeld.delete(site.id + "|" + a.uid)
     const d = readDesktop(site)
@@ -4016,19 +4400,13 @@ async function reissued(site, client, getAuth, a, began) {
   // settle: WorkBuddy has just turned the refresh token away as spent, so a
   // save another process of magpie's is making of what it got is waited
   // for (SETTLE_MS) before the sign-in is taken as gone (plugins#1909)
-  const newer = async (settle = false) => {
-    for (const ms of settle ? [0, ..._internal.settleMs] : [0]) {
-      if (ms) await sleep(ms)
-      const now = await getAuth().catch(() => null)
-      if (now?.type === "oauth" && now.source !== "desktop" && now.access && now.access !== began && now.access !== a.access) return now
-    }
-    return null
-  }
+  const newer = (settle = false) => savedElsewhere(getAuth, [began, a.access], settle)
   const saved = await newer()
   if (saved) return { a: saved }
   if (!refreshable(a)) return { why: a.refresh ? "its refresh token has ended" : "there is no refresh token to renew it with", kind: "nothing to renew with" }
+  const said = { client, why: `${asked} was refused (401)` }
   try {
-    const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client)
+    const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client, said)
     return next.access !== a.access ? { a: next } : { why: "renewing it gave the same token", kind: "unknown" }
   } catch (e) {
     if (refreshRefused(e)) {
@@ -4036,12 +4414,23 @@ async function reissued(site, client, getAuth, a, began) {
       // one refused before has been waited for already
       const saved = await newer(!e.known)
       if (saved) return { a: saved }
-      const why = `it refused the refresh token too (${e.said ?? e.message})`
+      // confirmed not saved by another process: record the refusal now
+      refusedOnce(site, a, e)
       const k = refusedKey(site, a.refresh)
       if (refusedRefresh.has(k)) refusedRefresh.set(k, { ...refusedRefresh.get(k), access: a.access, why })
+      const why = `it refused the refresh token too (${e.said ?? e.message})`
+      const at = refusedRefresh.get(k)?.at
+      // the chat went and was refused now, but the refresh token's refusal
+      // is the one known before: said with its time, not as a new one
+      if (!e.known && !e.shared) renewalSaid(site, said, `renewing the ${site.name} sign-in failed: ${e.message}${e.givenUp ? `; ${givenUpSaid(e)}` : ""}`, a, "warn")
+      if (e.known) return { why: `${why}${at ? `, first at ${stampOf(at)}` : ""}; the refresh token was not spent again`, kind: "refresh refused" }
       return { why, kind: "refresh refused" }
     }
-    return { why: `renewing it failed: ${e?.said ?? e?.message ?? e}`, kind: "unknown" }
+    // refused without WorkBuddy saying the sign-in is gone: the account is
+    // kept, and the refresh token asked again after a wait
+    const wait = signInUnsure(e) || e?.held ? "; tried again after a wait" : ""
+    if (!e?.held && !e?.shared) renewalSaid(site, said, `renewing the ${site.name} sign-in failed: ${e?.message ?? e}${wait}`, a, "warn")
+    return { why: `renewing it failed: ${e?.said ?? e?.message ?? e}${wait}`, kind: "unknown" }
   }
 }
 
@@ -6956,7 +7345,7 @@ function makePlugin(site) {
       if (res.status !== 401 || !invalidToken(res)) return res
       await res.body?.cancel().catch(() => {})
       if (a.source === "key") return mark(keyRefused(site, true))
-      const r = await reissued(site, client, getAuth, a, stored?.access)
+      const r = await reissued(site, client, getAuth, a, stored?.access, "a speech request")
       if (!r.a) return mark(signedOut(site, a, r.why, gone(a, r, true)))
       a = r.a
       const again = await send()
@@ -7058,7 +7447,7 @@ function makePlugin(site) {
       // renewed as before.
       refreshLead: LEAD_MS,
       rotating: true,
-      refresh: (auth) => refreshed(site, auth),
+      refresh: (auth) => refreshed(site, auth, client),
       // the account's daily check-in: magpie can run it once a day per
       // account, when its WorkBuddy check-in switch is on; the button in
       // Settings asks right away. China's meter only: the AI build has no
@@ -7074,7 +7463,7 @@ function makePlugin(site) {
           // an API key reads no credits (see usage), so it has no day to claim
           if (auth?.type === "api") return { outcome: "ineligible", message: "check-in needs a signed-in account, not an API key" }
           if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { outcome: "failed", message: "not signed in" }
-          const a = await current(site, client, auth)
+          const a = await current(site, client, auth, getAuth)
           const outcome = await checkinOf(site, a, { waits: [2000, 4000] })
           startGrowth(site, a, magpie)
           await autoCompensation(site, a, magpie)
@@ -7129,7 +7518,7 @@ function makePlugin(site) {
             await pace(site.id + "\n" + (stored?.uid ?? ""))
             const keyed = stored?.type === "api" ? keyAccount(stored) : null
             if (stored?.type !== "oauth" && !keyed) throw new Error(`${site.name} isn't signed in`)
-            let a = keyed ?? (await current(site, client, stored))
+            let a = keyed ?? (await current(site, client, stored, getAuth))
             const req = input instanceof Request ? input : null
             const route = speechRoute(req ? req.url : input)
             if (route) return spoken(route, a, stored, getAuth, req, init)
@@ -7280,7 +7669,7 @@ function makePlugin(site) {
               }
               if (!resendable(b)) return res
               await res.body?.cancel().catch(() => {})
-              const r = await reissued(site, client, getAuth, a, stored.access)
+              const r = await reissued(site, client, getAuth, a, stored.access, "a chat")
               if (!r.a) return out(r.why, gone(a, r, invalidToken(res)), res)
               renewed = true
               a = r.a
@@ -7422,7 +7811,7 @@ function makePlugin(site) {
         if (auth?.type === "api") return { error: `credits unknown with an API key (WorkBuddy's own client reads none with one); see ${site.keys.replace(/\/profile\/keys$/, "")}`, signIn: "kept" }
         if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { error: "not signed in", signIn: "kept" }
         try {
-          let a = await current(site, client, auth)
+          let a = await current(site, client, auth, getAuth)
           // the meter has no /v2 prefix, on either site
           const SUMMARY = "/billing/meter/get-user-resource-summary"
           // a 401 is answered as a chat's is: once, by a sign-in with
@@ -7434,7 +7823,7 @@ function makePlugin(site) {
             sum = await meter(site, a, SUMMARY)
           } catch (e) {
             if (e?.status !== 401) throw e
-            const r = await reissued(site, client, getAuth, a, auth.access)
+            const r = await reissued(site, client, getAuth, a, auth.access, "a usage read")
             if (!r.a) return { error: refusedText(site, a, r.why), signIn: gone(a, r, e.invalidToken) ? "expired" : "kept" }
             a = r.a
             try {
@@ -7533,7 +7922,7 @@ function makePlugin(site) {
       // magpie's "Import accounts from a file…" (OpenCode ignores these)
       importFrom: importFrom(site).en,
       importFroms: importFrom(site).froms,
-      import: (texts) => importSignIns(site, Array.isArray(texts) ? texts : [texts]),
+      import: (texts) => importSignIns(site, Array.isArray(texts) ? texts : [texts], client),
       methods: [
         {
           type: "oauth",
@@ -7798,4 +8187,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { WBError, invalidKey, tokenDigest, invalidAt, keepInvalid, dropInvalid, signInGone, signInUnsure, refreshRefused, refusedOnce, refusedSignIn, refusedKey, refusedRefresh, unsure, unsureRefused, unsureWaiting, unsureWords, UNSURE_MOST, failed, aged, agedTurn, agedTurns, AGED_GAP_MS, savedElsewhere, retryWait, unsentWhy, stampOf, givenUpSaid, refusedSaid, refusedWhy, redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, renew, inLock, heldNewer, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }

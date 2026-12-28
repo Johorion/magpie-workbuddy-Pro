@@ -10,7 +10,7 @@ const check = (name, ok) => { if (ok) { pass++; console.log("PASS", name) } else
 
 const syntax = spawnSync(process.execPath, ["--check", join(root, "index.mjs")], { encoding: "utf8" })
 check("index.mjs syntax", syntax.status === 0)
-for (const f of ["src/redact.mjs", "src/workbuddy/growth.mjs", "src/workbuddy/events.mjs", "src/workbuddy/bonus.mjs", "src/workbuddy/turing.mjs", "src/workbuddy/turing-worker.cjs", "scripts/turing-server.mjs"]) {
+for (const f of ["src/redact.mjs", "src/workbuddy/growth.mjs", "src/workbuddy/events.mjs", "src/workbuddy/bonus.mjs", "src/workbuddy/turing.mjs", "src/workbuddy/turing-worker.cjs", "scripts/turing-server.mjs", "scripts/turing-wine/server.mjs", "scripts/turing-wine/opt/workbuddy-turing/turing-token.mjs", "scripts/turing-wine/opt/workbuddy-turing/turing-worker.cjs"]) {
   const r = spawnSync(process.execPath, ["--check", join(root, f)], { encoding: "utf8" })
   check(`${f} syntax`, r.status === 0)
 }

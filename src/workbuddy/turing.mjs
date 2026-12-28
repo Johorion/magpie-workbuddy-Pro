@@ -15,6 +15,9 @@
 // Set WORKBUDDY_DEVICE_TOKEN=off (or 0/false) to disable attachment.
 // Set WORKBUDDY_TURING_SDK_DIR to point at a specific domestic turing-sdk.
 // Set WORKBUDDY_NODE_BIN to pick the node binary that runs the worker.
+// Set WORKBUDDY_TURING_URL (and optional WORKBUDDY_TURING_KEY) to fetch the
+// token from a remote signing service when no local SDK is available
+// (for example on NAS/Linux; see scripts/turing-server.mjs).
 // Nothing here writes the token to disk or logs it.
 
 import { spawn } from "node:child_process"
@@ -28,6 +31,7 @@ const WORKER = fileURLToPath(new URL("./turing-worker.cjs", import.meta.url))
 export const DEVICE_TOKEN_TTL_MS = 4 * 60_000
 export const DEVICE_TOKEN_HARD_MS = 5 * 60_000
 const MINT_TIMEOUT_MS = 15_000
+const REMOTE_TIMEOUT_MS = 8_000
 const BACKOFF_BASE_MS = 5_000
 const BACKOFF_MAX_MS = 60_000
 const TOKEN_MIN = 64
@@ -69,6 +73,19 @@ export function deviceTokenDisabled() {
 // shouldSendDeviceToken: domestic provider only, never API-key sessions.
 export function shouldSendDeviceToken(site, a) {
   return site?.id === "workbuddy" && site.ai !== true && !!a && a.source !== "key"
+}
+
+// remoteTuringUrl is the signing service URL from WORKBUDDY_TURING_URL,
+// with /token appended when the value names the host or another path.
+function remoteTuringUrl() {
+  const raw = String(process.env.WORKBUDDY_TURING_URL ?? "").trim()
+  if (!raw) return ""
+  const base = raw.replace(/\/+$/, "")
+  return /\/token$/i.test(base) ? base : `${base}/token`
+}
+
+function remoteTuringKey() {
+  return String(process.env.WORKBUDDY_TURING_KEY ?? "").trim()
 }
 
 function warnOnce(key, message) {
@@ -299,22 +316,62 @@ function mintFailed(reason) {
   return null
 }
 
+async function remoteMint() {
+  const url = remoteTuringUrl()
+  if (!url) throw new Error("remote token URL is not configured")
+  const headers = { "content-type": "application/json" }
+  const key = remoteTuringKey()
+  if (key) headers.Authorization = `Bearer ${key}`
+  let res
+  try {
+    res = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS) })
+  } catch (e) {
+    const why = e?.name === "TimeoutError" || e?.name === "AbortError" ? `timed out after ${REMOTE_TIMEOUT_MS}ms` : e?.message || e
+    throw new Error(`remote token request failed: ${sanitize(why)}`)
+  }
+  const text = await res.text().catch(() => "")
+  if (!res.ok) throw new Error(`remote token server HTTP ${res.status}: ${sanitize(text)}`)
+  let j
+  try {
+    j = JSON.parse(text)
+  } catch {
+    throw new Error(`remote token server returned invalid JSON: ${sanitize(text)}`)
+  }
+  if (j?.ok === false) throw new Error(`remote token server refused: ${sanitize(j?.error ?? j?.message ?? "")}`)
+  const token = typeof j?.token === "string" ? j.token.trim() : typeof j?.value === "string" ? j.value.trim() : ""
+  if (!tokenOk(token)) throw new Error("remote token server returned an invalid token shape")
+  return token
+}
+
 async function mintOnce() {
   let token = null
   try {
     if (testMint) {
       token = await withTimeout(Promise.resolve().then(() => testMint()), MINT_TIMEOUT_MS)
     } else {
-      const { dir, why } = resolveSdk()
-      if (!dir) return mintFailed(why || "no sdk")
-      const runtime = nodeRuntime()
-      if (!runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)")
-      token = await mintViaWorker(dir, runtime)
+      const canLocal = process.platform === "win32" || process.platform === "darwin"
+      const remote = remoteTuringUrl()
+      if (canLocal) {
+        const { dir, why } = resolveSdk()
+        if (dir) {
+          const runtime = nodeRuntime()
+          if (!runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)")
+          token = await mintViaWorker(dir, runtime)
+        } else if (remote) {
+          token = await remoteMint()
+        } else {
+          return mintFailed(why || "no sdk")
+        }
+      } else if (remote) {
+        token = await remoteMint()
+      } else {
+        return mintFailed(`not supported on ${process.platform}`)
+      }
     }
   } catch (e) {
     return mintFailed(e?.message || e || "mint failed")
   }
-  if (!tokenOk(token)) return mintFailed("sdk returned an invalid token shape")
+  if (!tokenOk(token)) return mintFailed("token source returned an invalid token shape")
   cached = { token, at: nowMs() }
   failures = 0
   backoffUntil = 0
@@ -327,7 +384,8 @@ async function mintOnce() {
 export async function getDeviceToken() {
   try {
     if (deviceTokenDisabled()) return null
-    if (process.platform !== "win32" && process.platform !== "darwin") {
+    const canLocal = process.platform === "win32" || process.platform === "darwin"
+    if (!canLocal && !remoteTuringUrl()) {
       warnOnce("platform", `[workbuddy-turing] X-Device-Token is not supported on ${process.platform}; requests go out without it`)
       return null
     }

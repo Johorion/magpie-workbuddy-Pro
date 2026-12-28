@@ -12,6 +12,8 @@ process.env.OPENCODE_WORKBUDDY_STATE = join(dir, "state.json")
 process.env.NODE_ENV = "test"
 delete process.env.WORKBUDDY_DEVICE_TOKEN
 delete process.env.MAGPIE_WORKBUDDY_DEVICE_TOKEN
+delete process.env.WORKBUDDY_TURING_URL
+delete process.env.WORKBUDDY_TURING_KEY
 process.env.WORKBUDDY_TURING_SDK_DIR = join(dir, "no-sdk")
 
 const { _internal: wb, WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin } = await import("../index.mjs")

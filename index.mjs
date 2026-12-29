@@ -1067,7 +1067,13 @@ async function withDeviceToken(site, a, headers) {
   }
   let token = null
   try {
-    token = await getDeviceToken(a?.uid || a?.accountId || a?.name || "")
+    // Per-account device tokens wait on a matching device identity from the
+    // sign-in itself: the browser sign-in does not know the account uid yet,
+    // so it mints under the shared identity while the first request would
+    // switch to the account's own. Off by default until sign-in and use can
+    // share one device identity; the maintainer setup is the shared token.
+    const perAccount = /^(?:1|on|true|yes)$/i.test(String(process.env.WORKBUDDY_TURING_PER_ACCOUNT ?? "").trim())
+    token = await getDeviceToken(perAccount ? (a?.uid || a?.accountId || a?.name || "") : "")
   } catch {}
   if (!token) return headers
   if (headers instanceof Headers) headers.set("X-Device-Token", token)

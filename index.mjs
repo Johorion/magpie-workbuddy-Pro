@@ -129,8 +129,8 @@ const SITES = {
     // product.json applicationName. Read from WorkBuddy 5.12.3.45538627
     // (CLI 2.181.0, product.json applicationName WorkBuddy), the update
     // feed's current build on 2026-12-11 (plugins#2312).
-    app: "5.12.3",
-    cli: "2.181.0",
+    app: "5.13.2",
+    cli: "2.185.0",
     appName: "WorkBuddy",
     // 5.9's CLI says on each chat where the agent runs; the desktop's own
     // is "local-agent" (X-Agent-Runtime, absent in 5.8)
@@ -1049,6 +1049,11 @@ function sign(site, a, headers) {
   headers.set("X-Agent-Purpose", "conversation")
   headers.set("X-IDE-Name", "WorkBuddy")
   headers.set("X-IDE-Version", site.app)
+  headers.set("X-Client-Version", site.app)
+  // the platform name the desktop's first-party headers use
+  headers.set("X-Client-Platform", process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : String(process.platform || "linux").toLowerCase())
+  headers.set("X-Client-Product", site.ai === true ? "workbuddy-ai" : "WorkBuddy")
+  headers.set("X-Agent-Core", "agent-cli")
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
 }
 
@@ -1131,7 +1136,7 @@ const SDK_ARCH = { x64: "x64", arm64: "arm64", arm: "arm", ia32: "x32", x32: "x3
 // enterprise's own model, or CUSTOM_LOCAL_MODEL_PREFIX "custom-local:").
 const customModel = (model) => typeof model === "string" && /^custom(-local)?:/.test(model)
 
-function chatHeaders(site, headers, model) {
+function chatHeaders(site, headers, model, a) {
   if (customModel(model)) {
     headers.delete("X-Private-Data")
     headers.delete("X-Agent-Intent")
@@ -1148,6 +1153,27 @@ function chatHeaders(site, headers, model) {
   headers.set("X-Stainless-Arch", SDK_ARCH[process.arch] ?? (process.arch ? `other:${process.arch}` : "unknown"))
   headers.set("X-Stainless-Runtime", "node")
   headers.set("X-Stainless-Runtime-Version", NODE)
+  // CN desktop 5.13.x chat identity (workbuddy2api-panel 1deafbf): the local
+  // task feature module, the bearer auth method and the base64 JSON
+  // X-Userinfo that 5.13.2 sends on a main chat. API keys keep api_key and
+  // send no X-Userinfo.
+  if (site?.id === "workbuddy" && a) {
+    const keyed = a.source === "key" || /^(?:ck_|pt_)/.test(String(a.access ?? a.key ?? ""))
+    if (keyed) {
+      headers.set("X-Auth-Method", "api_key")
+      headers.delete("X-Userinfo")
+    } else {
+      headers.set("X-Auth-Method", "bearer")
+      if (a.uid) {
+        const ui = { uin: String(a.uid) }
+        if (a.enterpriseId) ui.owner_uin = String(a.enterpriseId)
+        ui.token_source = "bearer"
+        headers.set("X-Userinfo", Buffer.from(JSON.stringify(ui), "utf8").toString("base64"))
+      } else headers.delete("X-Userinfo")
+    }
+    if (customModel(model)) headers.delete("X-Feature-Module")
+    else headers.set("X-Feature-Module", "local-task")
+  }
 }
 
 // keyAccount is the account an API key (OpenCode's {type: "api", key}) is
@@ -1756,7 +1782,7 @@ function attend(headers, body, session, who = "") {
 // needs to set the ids again for another account once the chat itself is
 // let go: the ids it set itself (not the caller's), and the digests of what
 // names the turn and the conversation, which are never sent as they are.
-function attendChat(headers, chat, session, who = "") {
+function attendChat(headers, chat, session, who = "", w3c = false) {
   const conv = conversationParts(chat, session)
   const turn = turnParts(chat)
   const ids = {
@@ -1766,7 +1792,21 @@ function attendChat(headers, chat, session, who = "") {
     turn: turn.length ? idFor("turn", [...conv, "|", ...turn]) : "",
     conv: conv.length ? idFor("conversation", conv) : "",
   }
-  return setIds(headers, ids, who)
+  return setIds(headers, { ...ids, w3c }, who)
+}
+
+// chatBaggage is the 8-segment W3C baggage the 5.13.2 desktop sends on a main
+// chat (workbuddy2api-panel buildChatBaggage, including x-agent-intent=craft).
+function chatBaggage(conv, turn, sendTimeMs) {
+  const parts = ["buddyId=", "buddyName="]
+  if (/^[0-9a-f]{32}$/.test(turn)) parts.push("workbuddy.prompt_request_id=" + turn)
+  parts.push("workbuddy.client_send_time=" + sendTimeMs)
+  if (conv) parts.push("codebuddy.session_id=" + encodeURIComponent(conv))
+  parts.push("workbuddy.client_platform=pc")
+  if (turn) parts.push("codebuddy.conversation_request_id=" + encodeURIComponent(turn))
+  parts.push("x-agent-intent=craft")
+  const bag = parts.join(",")
+  return Buffer.byteLength(bag, "utf8") > 8192 ? "" : bag
 }
 
 // setIds sets the message's id, and the turn's and conversation's for the
@@ -1785,6 +1825,15 @@ function setIds(headers, ids, who) {
   if (ids.conv && !headers.has("X-Conversation-ID")) {
     headers.set("X-Conversation-ID", own("conversation", ids.conv))
     set.push("X-Conversation-ID")
+  }
+  if (ids.w3c) {
+    const turn = headers.get("X-Conversation-Request-ID") || ""
+    const conv = headers.get("X-Conversation-ID") || ""
+    headers.set("X-Root-Request-ID", turn)
+    const bag = chatBaggage(conv, turn, Date.now())
+    if (bag) headers.set("baggage", bag)
+    else headers.delete("baggage")
+    set.push("X-Root-Request-ID", "baggage")
   }
   return { ...ids, set }
 }
@@ -7638,9 +7687,9 @@ function makePlugin(site) {
             const extraConv = completion && chat ? extraConversation(chat, session) : ""
             const signedWith = extraConv ? extraFieldsOn(chat, extraScope(site, a, chat.model, extraConv)) : 0
             if (signedWith) changed = true
-            chatHeaders(site, headers, chat?.model)
+            chatHeaders(site, headers, chat?.model, a)
             let who = scopeOf(a)
-            let ids = attendChat(headers, chat, session, who)
+            let ids = attendChat(headers, chat, session, who, site.id === "workbuddy")
             // the growth event WorkBuddy AI's client sends with a chat (#691),
             // for the conversation id the chat goes with
             let grownFor = ""
@@ -7728,7 +7777,7 @@ function makePlugin(site) {
               renewed = true
               a = r.a
               sign(site, a, headers)
-              chatHeaders(site, headers, model)
+              chatHeaders(site, headers, model, a)
               await withDeviceToken(site, a, headers)
               ids = reattend(headers, ids, who, (who = scopeOf(a)))
               const again = await post(b)

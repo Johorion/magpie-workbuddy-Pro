@@ -5,7 +5,7 @@ import { getTuringToken, getTuringStatus } from "./turing-token.mjs"
 const PORT = Number(process.env.PORT || 4618)
 const KEY = (process.env.WORKBUDDY_TURING_KEY || "").trim()
 const TOKEN_TTL_MS = 240000
-const TOKEN_TIMEOUT_MS = Number(process.env.TOKEN_TIMEOUT_MS || 7000)
+const TOKEN_TIMEOUT_MS = Number(process.env.TOKEN_TIMEOUT_MS || 12000)
 // turing-token.mjs refreshes its cache at 4 min. We serve the previous token
 // (still well inside upstream ~5 min validity) while a refresh is in flight,
 // so a slow Wine mint never makes a magpie request (8s client timeout) fail.

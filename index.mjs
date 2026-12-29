@@ -342,6 +342,7 @@ async function call(site, method, path, headers = {}, body, signal = AbortSignal
   const enterpriseLocked =
     Boolean(account?.enterpriseId) ||
     Object.entries(reqHeaders).some(([name, value]) => name.toLowerCase() === "x-enterprise-id" && String(value ?? "").trim())
+  if (site?.id === "workbuddy" && account) cnIdentityHeaders(site, account, reqHeaders)
   if (
     site?.id === "workbuddy" &&
     account?.source !== "key" &&
@@ -1084,6 +1085,45 @@ async function withDeviceToken(site, a, headers) {
   if (headers instanceof Headers) headers.set("X-Device-Token", token)
   else headers["X-Device-Token"] = token
   return headers
+}
+
+// setHeaderValue writes or removes a header on a Headers or a plain object.
+function setHeaderValue(headers, name, value) {
+  if (headers instanceof Headers) {
+    if (value === undefined) headers.delete(name)
+    else headers.set(name, value)
+    return
+  }
+  if (value === undefined) {
+    for (const k of Object.keys(headers)) if (k.toLowerCase() === name.toLowerCase()) delete headers[k]
+  } else headers[name] = value
+}
+
+// cnIdentityHeaders adds the WorkBuddy 5.13.2 first-party identity headers to
+// a CN API request that names an account: the same set chatHeaders puts on a
+// chat (X-Auth-Method, X-Userinfo, X-Feature-Module, X-Client-*, X-Agent-Core),
+// for the billing/usage and OAuth-refresh requests that follow a chat. API
+// keys keep api_key and send no X-Userinfo.
+function cnIdentityHeaders(site, a, headers) {
+  if (site?.id !== "workbuddy" || !a || a.source === "desktop") return
+  setHeaderValue(headers, "X-Client-Version", site.app)
+  setHeaderValue(headers, "X-Client-Platform", process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : String(process.platform || "linux").toLowerCase())
+  setHeaderValue(headers, "X-Client-Product", "WorkBuddy")
+  setHeaderValue(headers, "X-Agent-Core", "agent-cli")
+  setHeaderValue(headers, "X-Feature-Module", "local-task")
+  const keyed = a.source === "key" || /^(?:ck_|pt_)/.test(String(a.access ?? a.key ?? ""))
+  if (keyed) {
+    setHeaderValue(headers, "X-Auth-Method", "api_key")
+    setHeaderValue(headers, "X-Userinfo", undefined)
+    return
+  }
+  setHeaderValue(headers, "X-Auth-Method", "bearer")
+  if (a.uid) {
+    const ui = { uin: String(a.uid) }
+    if (a.enterpriseId) ui.owner_uin = String(a.enterpriseId)
+    ui.token_source = "bearer"
+    setHeaderValue(headers, "X-Userinfo", Buffer.from(JSON.stringify(ui), "utf8").toString("base64"))
+  } else setHeaderValue(headers, "X-Userinfo", undefined)
 }
 
 // cliAgent is the User-Agent WorkBuddy's desktop CLI sends its API calls
@@ -4326,6 +4366,7 @@ async function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout
   const headers = { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
     Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
     "X-IDE-Type": "WorkBuddy", ...enterpriseHeaders(a) }
+  cnIdentityHeaders(site, a, headers)
   await withDeviceToken(site, a, headers)
   return fetch(endpointOf(site, a) + path, {
     method: "POST",

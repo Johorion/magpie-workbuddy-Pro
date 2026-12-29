@@ -21,7 +21,8 @@
 // Nothing here writes the token to disk or logs it.
 
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -37,10 +38,17 @@ const BACKOFF_MAX_MS = 60_000
 const TOKEN_MIN = 64
 const TOKEN_MAX = 65536
 
-let cached = null // { token, at }
-let inflight = null
-let backoffUntil = 0
-let failures = 0
+// Per-account state: key -> { cached: {token, at} | null, inflight, backoffUntil, failures }.
+// Without an account key (tests, old callers) key is "" and behaviour is unchanged.
+const states = new Map()
+function stateFor(key) {
+  let s = states.get(key)
+  if (!s) states.set(key, (s = { cached: null, inflight: null, backoffUntil: 0, failures: 0 }))
+  return s
+}
+function accountKeyOf(value) {
+  return value == null ? "" : String(value).trim()
+}
 const warned = new Set()
 
 // test seams: a substitute minter and clock, used only by tests
@@ -49,10 +57,7 @@ let testNow = null
 const nowMs = () => (testNow ? testNow() : Date.now())
 
 export function resetDeviceTokenState() {
-  cached = null
-  inflight = null
-  backoffUntil = 0
-  failures = 0
+  states.clear()
   warned.clear()
 }
 
@@ -275,7 +280,40 @@ function appVersionOf(sdkDir) {
   return m ? m[1] : ""
 }
 
-function mintViaWorker(sdkDir, runtime) {
+// Per-account device identity. The official domestic SDK keeps its
+// TuringShield device record under %LOCALAPPDATA%\TuringShield. Giving the
+// worker its own USERPROFILE/LOCALAPPDATA/APPDATA/TEMP root makes it create a
+// separate device record (and therefore a separate device token) per account
+// instead of one token shared by the whole pool — the per-account storage-root
+// isolation described on workbuddy2api-hub#258. Set
+// WORKBUDDY_TURING_ACCOUNT_ISOLATION=off to fall back to the shared root, or
+// WORKBUDDY_TURING_PROFILE_DIR to move the profile store elsewhere.
+function isolationEnabled() {
+  const raw = process.env.WORKBUDDY_TURING_ACCOUNT_ISOLATION ?? ""
+  return !/^(?:off|0|false|no)$/i.test(String(raw).trim())
+}
+
+function profileRootFor(key) {
+  const base = String(process.env.WORKBUDDY_TURING_PROFILE_DIR ?? "").trim() ||
+    join(process.env.LOCALAPPDATA || process.env.USERPROFILE || homedir(), "magpie-workbuddy-turing", "profiles")
+  const slug = key.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 48) || "default"
+  const digest = createHash("sha256").update(key).digest("hex").slice(0, 10)
+  return join(base, `${slug}-${digest}`)
+}
+
+function profileEnvFor(key) {
+  const root = profileRootFor(key)
+  const local = join(root, "AppData", "Local")
+  const roaming = join(root, "AppData", "Roaming")
+  const temp = join(local, "Temp")
+  try {
+    mkdirSync(temp, { recursive: true })
+    mkdirSync(roaming, { recursive: true })
+  } catch {}
+  return { USERPROFILE: root, HOME: root, LOCALAPPDATA: local, APPDATA: roaming, TEMP: temp, TMP: temp }
+}
+
+function mintViaWorker(sdkDir, runtime, key) {
   return new Promise((resolve, reject) => {
     const env = {
       ...process.env,
@@ -286,6 +324,7 @@ function mintViaWorker(sdkDir, runtime) {
       TURING_KEYCHAIN_STORAGE: "false",
       TURING_TIMEOUT_MS: "10000",
     }
+    if (key && isolationEnabled()) Object.assign(env, profileEnvFor(key))
     let child
     try {
       if (runtime.cmd) {
@@ -341,15 +380,15 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
-function mintFailed(reason) {
-  failures += 1
-  const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 4))
-  backoffUntil = nowMs() + wait
+function mintFailed(reason, st) {
+  st.failures += 1
+  const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(st.failures - 1, 4))
+  st.backoffUntil = nowMs() + wait
   warnOnce("mint", `[workbuddy-turing] X-Device-Token unavailable, requests go out without it: ${sanitize(reason)}`)
   return null
 }
 
-async function remoteMint() {
+async function remoteMint(accountKey) {
   const url = remoteTuringUrl()
   if (!url) throw new Error("remote token URL is not configured")
   const headers = { "content-type": "application/json" }
@@ -357,7 +396,10 @@ async function remoteMint() {
   if (key) headers.Authorization = `Bearer ${key}`
   let res
   try {
-    res = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS) })
+    // accountKey asks a per-account-capable signer (scripts/turing-wine) for
+    // the token minted under that account's own device identity. Older
+    // signers ignore the body and keep answering with the shared token.
+    res = await fetch(url, { method: "POST", headers, body: accountKey ? JSON.stringify({ account: accountKey }) : "{}", signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS) })
   } catch (e) {
     const why = e?.name === "TimeoutError" || e?.name === "AbortError" ? `timed out after ${REMOTE_TIMEOUT_MS}ms` : e?.message || e
     throw new Error(`remote token request failed: ${sanitize(why)}`)
@@ -376,11 +418,11 @@ async function remoteMint() {
   return token
 }
 
-async function mintOnce() {
+async function mintOnce(key, st) {
   let token = null
   try {
     if (testMint) {
-      token = await withTimeout(Promise.resolve().then(() => testMint()), MINT_TIMEOUT_MS)
+      token = await withTimeout(Promise.resolve().then(() => testMint(key)), MINT_TIMEOUT_MS)
     } else {
       const canLocal = process.platform === "win32" || process.platform === "darwin"
       const remote = remoteTuringUrl()
@@ -388,33 +430,36 @@ async function mintOnce() {
         const { dir, why } = resolveSdk()
         if (dir) {
           const runtime = nodeRuntime()
-          if (!runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)")
-          token = await mintViaWorker(dir, runtime)
+          if (!runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)", st)
+          token = await mintViaWorker(dir, runtime, key)
         } else if (remote) {
-          token = await remoteMint()
+          token = await remoteMint(key)
         } else {
-          return mintFailed(why || "no sdk")
+          return mintFailed(why || "no sdk", st)
         }
       } else if (remote) {
-        token = await remoteMint()
+        token = await remoteMint(key)
       } else {
-        return mintFailed(`not supported on ${process.platform}`)
+        return mintFailed(`not supported on ${process.platform}`, st)
       }
     }
   } catch (e) {
-    return mintFailed(e?.message || e || "mint failed")
+    return mintFailed(e?.message || e || "mint failed", st)
   }
-  if (!tokenOk(token)) return mintFailed("token source returned an invalid token shape")
-  cached = { token, at: nowMs() }
-  failures = 0
-  backoffUntil = 0
+  if (!tokenOk(token)) return mintFailed("token source returned an invalid token shape", st)
+  st.cached = { token, at: nowMs() }
+  st.failures = 0
+  st.backoffUntil = 0
   warned.delete("mint")
-  return cached.token
+  return st.cached.token
 }
 
 // getDeviceToken returns the cached token or mints a new one; null when no
-// token can be had. Never throws.
-export async function getDeviceToken() {
+// token can be had. Never throws. accountKey (a uid/accountId) selects that
+// account's own cache slot and SDK storage root.
+export async function getDeviceToken(accountKey) {
+  const key = accountKeyOf(accountKey)
+  const st = stateFor(key)
   try {
     if (deviceTokenDisabled()) return null
     const canLocal = process.platform === "win32" || process.platform === "darwin"
@@ -423,18 +468,18 @@ export async function getDeviceToken() {
       return null
     }
     const t = nowMs()
-    if (cached && t - cached.at >= DEVICE_TOKEN_HARD_MS) cached = null
-    if (cached && t - cached.at < DEVICE_TOKEN_TTL_MS) return cached.token
-    if (t < backoffUntil) return cached?.token ?? null
-    if (!inflight) {
-      inflight = mintOnce().finally(() => { inflight = null })
+    if (st.cached && t - st.cached.at >= DEVICE_TOKEN_HARD_MS) st.cached = null
+    if (st.cached && t - st.cached.at < DEVICE_TOKEN_TTL_MS) return st.cached.token
+    if (t < st.backoffUntil) return st.cached?.token ?? null
+    if (!st.inflight) {
+      st.inflight = mintOnce(key, st).finally(() => { st.inflight = null })
     }
-    const fresh = await inflight
+    const fresh = await st.inflight
     if (fresh) return fresh
     const after = nowMs()
-    return cached && after - cached.at < DEVICE_TOKEN_HARD_MS ? cached.token : null
+    return st.cached && after - st.cached.at < DEVICE_TOKEN_HARD_MS ? st.cached.token : null
   } catch {
     const t = nowMs()
-    return cached && t - cached.at < DEVICE_TOKEN_HARD_MS ? cached.token : null
+    return st.cached && t - st.cached.at < DEVICE_TOKEN_HARD_MS ? st.cached.token : null
   }
 }

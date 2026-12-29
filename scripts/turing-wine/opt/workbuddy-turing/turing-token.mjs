@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -26,10 +27,17 @@ const DEFAULT_APP_SDK_DIR = join(
   "turing-sdk",
 )
 
-let cache = null // { token: string, fetchedAt: number, ms: number }
-let lastError = null
-let nextRetryAt = 0
-let inFlight = null
+// Per-account state. Key "" keeps the legacy shared behaviour (one token for
+// every caller that does not send an account key).
+const states = new Map()
+function stateFor(key) {
+  let s = states.get(key)
+  if (!s) states.set(key, (s = { cache: null, lastError: null, nextRetryAt: 0, inFlight: null }))
+  return s
+}
+function accountKeyOf(value) {
+  return typeof value === "string" ? value.trim() : ""
+}
 
 function disabled() {
   const v = (process.env.MAGPIE_WORKBUDDY_DEVICE_TOKEN || "").trim().toLowerCase()
@@ -349,68 +357,145 @@ function spawnWorkerOnce(rt) {
   })
 }
 
-async function spawnWorker() {
+function accountShieldDir(rt, key) {
+  const digest = createHash("sha256").update(key).digest("hex").slice(0, 20)
+  return join(rt.shimDir, "turing-accounts", digest, "TuringShield")
+}
+
+function sharedShieldDir(rt) {
+  return join(rt.shimDir, "turing-accounts", "_shared", "TuringShield")
+}
+
+// Wine pins LOCALAPPDATA to the prefix's own profile, so environment
+// overrides do not isolate accounts. Instead point the prefix's TuringShield
+// directory at the account's own copy of the device state before the worker
+// runs. Mints are serialised through one chain so two accounts never share a
+// directory at the same time. The first switch moves the old shared directory
+// aside (turing-accounts/_shared/).
+let mintChain = Promise.resolve()
+function serialized(fn) {
+  const run = mintChain.then(fn, fn)
+  mintChain = run.then(() => {}, () => {})
+  return run
+}
+
+function shieldLinkPath(rt) {
+  return join(rt.winePrefix, "drive_c", "users", "root", "AppData", "Local", "TuringShield")
+}
+
+function prepareAccountShield(rt, key) {
+  const link = shieldLinkPath(rt)
+  const mine = key ? accountShieldDir(rt, key) : sharedShieldDir(rt)
+  mkdirSync(mine, { recursive: true })
+  mkdirSync(join(link, ".."), { recursive: true })
+  let cur = null
+  try { cur = lstatSync(link) } catch {}
+  if (cur) {
+    if (cur.isSymbolicLink()) {
+      let target = ""
+      try { target = readlinkSync(link) } catch {}
+      if (target === mine) return
+      rmSync(link, { force: true })
+    } else {
+      // First switch after upgrading: adopt the existing shared directory for
+      // the legacy key (""), so tokens that do not name an account keep the
+      // old device registration; named accounts start with a fresh identity.
+      const shared = sharedShieldDir(rt)
+      if (mine === shared) {
+        rmSync(shared, { recursive: true, force: true })
+        try { renameSync(link, shared) } catch { rmSync(link, { recursive: true, force: true }) }
+      } else {
+        let sharedHas = false
+        try { sharedHas = readdirSync(shared).length > 0 } catch {}
+        if (!sharedHas) {
+          mkdirSync(shared, { recursive: true })
+          try { rmSync(shared, { recursive: true, force: true }); renameSync(link, shared) } catch { rmSync(link, { recursive: true, force: true }) }
+        } else {
+          rmSync(link, { recursive: true, force: true })
+        }
+      }
+    }
+  }
+  symlinkSync(mine, link, "dir")
+}
+
+async function spawnWorker(key) {
+  const s = stateFor(key)
   const rt = resolveRuntime()
   if (!rt) {
-    lastError = "sdk-missing"
-    nextRetryAt = Date.now() + STRUCTURAL_BACKOFF_MS
+    s.lastError = "sdk-missing"
+    s.nextRetryAt = Date.now() + STRUCTURAL_BACKOFF_MS
     return ""
   }
   if (rt.mode === "file") {
     const res = readTokenFile(rt.sdkDir)
     if (res.token) {
-      cache = { token: res.token, fetchedAt: Date.now(), ms: 0 }
-      lastError = null
-      nextRetryAt = 0
+      s.cache = { token: res.token, fetchedAt: Date.now(), ms: 0 }
+      s.lastError = null
+      s.nextRetryAt = 0
       return res.token
     }
-    lastError = res.error || "token-file-failed"
-    nextRetryAt = Date.now() + FAIL_BACKOFF_MS
+    s.lastError = res.error || "token-file-failed"
+    s.nextRetryAt = Date.now() + FAIL_BACKOFF_MS
     return ""
   }
   if (!isDomesticSdk(rt.sdkDir)) {
-    lastError = "sdk-non-domestic"
-    nextRetryAt = Date.now() + STRUCTURAL_BACKOFF_MS
+    s.lastError = "sdk-non-domestic"
+    s.nextRetryAt = Date.now() + STRUCTURAL_BACKOFF_MS
     return ""
   }
 
-  const maxAttempts = rt.mode === "wine" ? 3 : 1
-  let lastRes = { tok: "", err: "unknown", structural: false }
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    lastRes = await spawnWorkerOnce(rt)
-    if (lastRes.tok) {
-      cache = { token: lastRes.tok, fetchedAt: Date.now(), ms: lastRes.ms ?? 0 }
-      lastError = null
-      nextRetryAt = 0
-      return lastRes.tok
+  const run = async () => {
+    if (rt.mode === "wine") {
+      try {
+        prepareAccountShield(rt, key)
+      } catch (e) {
+        s.lastError = `shield-switch-failed:${e?.code || e?.message || e}`
+        s.nextRetryAt = Date.now() + FAIL_BACKOFF_MS
+        return ""
+      }
     }
-    if (lastRes.structural || attempt === maxAttempts) break
-    await new Promise((r) => setTimeout(r, 300))
+    const maxAttempts = rt.mode === "wine" ? 3 : 1
+    let lastRes = { tok: "", err: "unknown", structural: false }
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      lastRes = await spawnWorkerOnce(rt)
+      if (lastRes.tok) {
+        s.cache = { token: lastRes.tok, fetchedAt: Date.now(), ms: lastRes.ms ?? 0 }
+        s.lastError = null
+        s.nextRetryAt = 0
+        return lastRes.tok
+      }
+      if (lastRes.structural || attempt === maxAttempts) break
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    s.lastError = lastRes.err
+    s.nextRetryAt = Date.now() + (lastRes.structural ? STRUCTURAL_BACKOFF_MS : FAIL_BACKOFF_MS)
+    return ""
   }
-  lastError = lastRes.err
-  nextRetryAt = Date.now() + (lastRes.structural ? STRUCTURAL_BACKOFF_MS : FAIL_BACKOFF_MS)
-  return ""
+  return rt.mode === "wine" ? serialized(run) : run()
 }
 
-export async function getTuringToken() {
+export async function getTuringToken(accountKey = "") {
   if (disabled()) return ""
+  const key = accountKeyOf(accountKey)
+  const s = stateFor(key)
   const now = Date.now()
-  if (cache && now - cache.fetchedAt < REFRESH_INTERVAL_MS) return cache.token
-  if (now < nextRetryAt) {
-    return cache && now - cache.fetchedAt < TOKEN_MAX_AGE_MS ? cache.token : ""
+  if (s.cache && now - s.cache.fetchedAt < REFRESH_INTERVAL_MS) return s.cache.token
+  if (now < s.nextRetryAt) {
+    return s.cache && now - s.cache.fetchedAt < TOKEN_MAX_AGE_MS ? s.cache.token : ""
   }
-  if (!inFlight) {
-    inFlight = spawnWorker().finally(() => { inFlight = null })
+  if (!s.inFlight) {
+    s.inFlight = spawnWorker(key).finally(() => { s.inFlight = null })
   }
-  const fresh = await inFlight
+  const fresh = await s.inFlight
   if (fresh) return fresh
-  return cache && Date.now() - cache.fetchedAt < TOKEN_MAX_AGE_MS ? cache.token : ""
+  return s.cache && Date.now() - s.cache.fetchedAt < TOKEN_MAX_AGE_MS ? s.cache.token : ""
 }
 
 // Attaches X-Device-Token for CN WorkBuddy ONLY; never touches workbuddy-ai or API-key sessions.
 export async function attachTuringToken(site, headers, account) {
   if (!site || site.ai || account?.source === "key") return false
-  const tok = await getTuringToken()
+  const tok = await getTuringToken(account?.uid || account?.accountId || account?.name || "")
   if (!tok) return false
   if (headers instanceof Headers) {
     headers.set("X-Device-Token", tok)
@@ -427,17 +512,18 @@ export async function attachTuringToken(site, headers, account) {
   return true
 }
 
-export function getTuringStatus() {
+export function getTuringStatus(accountKey = "") {
+  const s = stateFor(accountKeyOf(accountKey))
   const rt = resolveRuntime()
   return {
     disabled: disabled(),
     mode: rt ? rt.mode : null,
     sdkDir: rt ? rt.sdkDir : null,
-    cached: !!cache,
-    length: cache ? cache.token.length : 0,
-    ageMs: cache ? Date.now() - cache.fetchedAt : null,
-    lastMs: cache ? cache.ms : null,
-    lastError,
+    cached: !!s.cache,
+    length: s.cache ? s.cache.token.length : 0,
+    ageMs: s.cache ? Date.now() - s.cache.fetchedAt : null,
+    lastMs: s.cache ? s.cache.ms : null,
+    lastError: s.lastError,
   }
 }
 
@@ -452,9 +538,6 @@ export const _test = {
   toWinePath,
   toWslWinPath,
   resetCache() {
-    cache = null
-    lastError = null
-    nextRetryAt = 0
-    inFlight = null
+    states.clear()
   },
 }

@@ -9,6 +9,9 @@ const dir = mkdtempSync(join(process.env.TEMP || process.env.TMP || tmpdir(), "w
 const stateFile = join(dir, "state.json")
 process.env.OPENCODE_WORKBUDDY_STATE = stateFile
 process.env.NODE_ENV = "test"
+// These tests stub fetch to exercise the refresh state machine. Keep the
+// Turing device-token minter out of the timing-sensitive 20ms assertions.
+process.env.WORKBUDDY_DEVICE_TOKEN = "off"
 const { _internal: wb } = await import("../index.mjs")
 
 const site = { id: "workbuddy", name: "WorkBuddy", endpoint: "https://www.workbuddy.cn", app: "5.12.3", ai: false }

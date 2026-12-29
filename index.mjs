@@ -1067,7 +1067,7 @@ async function withDeviceToken(site, a, headers) {
   }
   let token = null
   try {
-    token = await getDeviceToken()
+    token = await getDeviceToken(a?.uid || a?.accountId || a?.name || "")
   } catch {}
   if (!token) return headers
   if (headers instanceof Headers) headers.set("X-Device-Token", token)

@@ -20,10 +20,10 @@
 // (for example on NAS/Linux; see scripts/turing-server.mjs).
 // Nothing here writes the token to disk or logs it.
 
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const WORKER = fileURLToPath(new URL("./turing-worker.cjs", import.meta.url))
@@ -143,11 +143,44 @@ function versionDirs(root) {
 
 const SDK_TAIL = join("resources", "app.asar.unpacked", "native", "turing-sdk")
 
+// Windows installs made by the official installer are not always under
+// %LOCALAPPDATA%\\Programs: this machine keeps WorkBuddy in D:\\AI\\workbuddy
+// and registers HKCU\\...\\Run\\WorkBuddy.WorkBuddy pointing at WorkBuddy.exe.
+// Read that registration so a custom drive/folder is found without env vars.
+function windowsRegistryRoots() {
+  const roots = []
+  try {
+    const raw = execFileSync("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 3000,
+    })
+    for (const line of String(raw).split(/\r?\n/)) {
+      const m = /^\s+(.+?)\s+REG_SZ\s+(.*)$/.exec(line)
+      if (!m) continue
+      const key = m[1].trim()
+      const value = m[2].trim()
+      const candidate = /workbuddy/i.test(key) || /workbuddy/i.test(value)
+      if (!candidate) continue
+      if (/workbuddy\s*ai/i.test(`${key} ${value}`)) continue
+      let exe = value
+      const quoted = /^"([^"]+)"/.exec(value)
+      exe = quoted ? quoted[1] : value.replace(/\s+--?\S.*$/, "").trim()
+      const dir = dirname(exe)
+      if (dir && dir !== ".") roots.push(dir)
+    }
+  } catch {}
+  return roots
+}
+
 // installRoots are the places the desktop client (or a dev checkout) keeps
 // its resources directory.
 function* installRoots() {
   if (process.platform === "win32") {
-    yield "D:\\AI\\workbuddy" // dev checkout layout: <root>\versions\<ver>\resources\...
+    for (const root of windowsRegistryRoots()) yield root
+    const custom = String(process.env.WORKBUDDY_APP_PATH ?? "").trim()
+    if (custom) yield custom
+    for (const root of ["D:\\AI\\workbuddy", "D:\\workbuddy"]) yield root
     const la = process.env.LOCALAPPDATA
     const pf = process.env.ProgramFiles
     const pf86 = process.env["ProgramFiles(x86)"]

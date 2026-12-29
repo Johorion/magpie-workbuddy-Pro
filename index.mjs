@@ -326,16 +326,36 @@ class WBError extends Error {
 
 // call makes a request of WorkBuddy's plugin API, which answers
 // {code, msg, data}; a code but 0 is an error.
-async function call(site, method, path, headers = {}, body, signal = AbortSignal.timeout(30000)) {
+async function call(site, method, path, headers = {}, body, signal = AbortSignal.timeout(30000), account) {
   await pace(site.id + "\n" + (headers.Authorization ?? ""))
+  const reqHeaders = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "User-Agent": "WorkBuddy/" + site.app,
+    ...headers,
+  }
+  // CN OAuth endpoints require the desktop's Turing Shield device token too.
+  // (Port of wscffaa/magpie-workbuddy-turing index.mjs call(): state/token/
+  // refresh/login-account get X-Device-Token; enterprise/iOA and API-key
+  // requests, and non-CN sites, are left untouched.)
+  const route = path.split("?", 1)[0]
+  const enterpriseLocked =
+    Boolean(account?.enterpriseId) ||
+    Object.entries(reqHeaders).some(([name, value]) => name.toLowerCase() === "x-enterprise-id" && String(value ?? "").trim())
+  if (
+    site?.id === "workbuddy" &&
+    account?.source !== "key" &&
+    !enterpriseLocked &&
+    (route === "/v2/plugin/auth/state" ||
+      route === "/v2/plugin/auth/token" ||
+      route === "/v2/plugin/auth/token/refresh" ||
+      route === "/v2/plugin/login/account")
+  ) {
+    await withDeviceToken(site, account ?? {}, reqHeaders)
+  }
   const res = await fetch(site.endpoint + path, {
     method,
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "User-Agent": "WorkBuddy/" + site.app,
-      ...headers,
-    },
+    headers: reqHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
   })
@@ -716,7 +736,7 @@ function spend(site, a, save, key, said) {
         "X-Auth-Refresh-Source": "plugin",
         "X-Domain": domainOf(site, a),
         ...enterpriseHeaders(a),
-      }, {}).catch((e) => {
+      }, {}, undefined, a).catch((e) => {
         if (e instanceof WBError) {
           const n = (failed.get(key)?.n ?? 0) + 1
           failed.delete(key)

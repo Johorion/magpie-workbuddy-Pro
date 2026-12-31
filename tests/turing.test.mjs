@@ -305,18 +305,24 @@ test("mint failure degrades without throwing, keeps old token to 5 minute cap, b
   }
 })
 
-test("domestic request degrades to no header when mint fails (no throw)", async () => {
+test("domestic request fails closed when mint fails: nothing sent, 503 error, option can opt out", async () => {
   wb.__setDeviceTokenHooks({ mint: async () => { throw new Error("no sdk") }, now: () => Date.now() })
   const { calls, restore } = stubFetch()
-  const { warns } = await captureWarns(async () => {
-    const res = await wb.meterAsked(cnSite, oauth(), "/billing/meter/get-user-resource-summary", {})
-    await res.text().catch(() => {})
-  })
   try {
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].headers.get("x-device-token"), null)
-    assert.equal(calls[0].headers.get("x-machine-id"), null)
-    assert.ok(warns.some((w) => w.includes("X-Device-Token unavailable")))
+    await assert.rejects(
+      () => wb.meterAsked(cnSite, oauth(), "/billing/meter/get-user-resource-summary", {}),
+      (e) => e instanceof wb.TuringTokenUnavailableError && e.code === "turing_token_unavailable" && e.status === 503,
+    )
+    assert.equal(calls.length, 0)
+    process.env.WORKBUDDY_TURING_FAIL_OPEN = "1"
+    try {
+      const res = await wb.meterAsked(cnSite, oauth(), "/billing/meter/get-user-resource-summary", {})
+      await res.text().catch(() => {})
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].headers.get("x-device-token"), null)
+    } finally {
+      delete process.env.WORKBUDDY_TURING_FAIL_OPEN
+    }
   } finally {
     restore()
   }

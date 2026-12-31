@@ -1007,6 +1007,7 @@ async function fresh(site, client, a, getAuth) {
     else aheadHeld.delete(key)
     return next
   } catch (e) {
+    if (e instanceof TuringTokenUnavailableError) throw e
     if (signInGone(e) && a.source !== "desktop") {
       // WorkBuddy's word that the sign-in can't come back. Without a lock
       // another process may have spent the same refresh token and be
@@ -1090,6 +1091,7 @@ async function refreshed(site, auth, client) {
     try {
       next = await renew(site, a, undefined, undefined, { client, why: "magpie's own renewal near its end" })
     } catch (e) {
+      if (e instanceof TuringTokenUnavailableError) throw e
       if (refreshRefused(e)) refusedOnce(site, a, e)
       if (signInGone(e) && e?.known) throw Object.assign(new Error(`WorkBuddy token refresh: ${unsentWhy(refusedWhy(e), refusedRefresh.get(refusedKey(site, a.refresh))?.at ?? e.heldAt)}`), { signIn: "expired" })
       if (signInGone(e)) throw Object.assign(new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`), { signIn: "expired" })
@@ -1148,11 +1150,43 @@ function sign(site, a, headers) {
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
 }
 
+// turingFailOpen restores the old behavior of sending a guarded domestic
+// request without X-Device-Token when no token can be minted (the gate that
+// revoked sign-ins with 12153). Off by default: fail closed instead.
+function turingFailOpen() {
+  return /^(?:1|on|true|yes)$/i.test(String(process.env.WORKBUDDY_TURING_FAIL_OPEN ?? "").trim())
+}
+
+class TuringTokenUnavailableError extends Error {
+  constructor(reason = "device token unavailable") {
+    super(`WorkBuddy CN device token unavailable (${reason}). Run the WorkBuddy desktop app or configure WORKBUDDY_TURING_URL; the request was not sent so the saved sign-in stays valid.`)
+    this.name = "TuringTokenUnavailableError"
+    this.code = "turing_token_unavailable"
+    this.status = 503
+    this.reason = reason
+  }
+}
+
+const withTuringErrorResponse = (handler) => async (input, init) => {
+  try {
+    return await handler(input, init)
+  } catch (error) {
+    if (!(error instanceof TuringTokenUnavailableError)) throw error
+    return Response.json({ error: { message: error.message, type: error.code, code: error.code } }, {
+      status: error.status,
+      headers: { "X-Magpie-Sign-In": "kept" },
+    })
+  }
+}
+
 // withDeviceToken adds X-Device-Token to a domestic WorkBuddy request that
 // isn't an API-key session: the desktop client mints one through its local
 // Turing Shield SDK (turing.mjs caches it in memory). It also drops the
-// synthetic machine headers the desktop client no longer sends. Without a
-// token (no SDK, mint failure) the request goes out as it did before.
+// synthetic machine headers the desktop client no longer sends. Since
+// 0.3.24 (fail-closed) a guarded domestic request whose device token cannot
+// be minted is never sent token-less: it throws TuringTokenUnavailableError
+// (503, the saved sign-in kept) unless WORKBUDDY_TURING_FAIL_OPEN=1 or
+// WORKBUDDY_DEVICE_TOKEN=off.
 async function withDeviceToken(site, a, headers) {
   if (!shouldSendDeviceToken(site, a)) return headers
   const drop = ["X-Machine-ID", "X-Session-ID"]
@@ -1171,12 +1205,15 @@ async function withDeviceToken(site, a, headers) {
     const perAccount = /^(?:1|on|true|yes)$/i.test(String(process.env.WORKBUDDY_TURING_PER_ACCOUNT ?? "").trim())
     token = await getDeviceToken(perAccount ? (a?.uid || a?.accountId || a?.name || "") : "")
   } catch {}
-  if (!token) return headers
+  if (!token) {
+    const disabled = /^(?:off|0|false|no)$/i.test(String(process.env.WORKBUDDY_DEVICE_TOKEN ?? process.env.MAGPIE_WORKBUDDY_DEVICE_TOKEN ?? "").trim())
+    if (disabled || turingFailOpen()) return headers
+    throw new TuringTokenUnavailableError("Turing Shield SDK unavailable or mint failed")
+  }
   if (headers instanceof Headers) headers.set("X-Device-Token", token)
   else headers["X-Device-Token"] = token
   return headers
 }
-
 // setHeaderValue writes or removes a header on a Headers or a plain object.
 function setHeaderValue(headers, name, value) {
   if (headers instanceof Headers) {
@@ -4190,7 +4227,7 @@ async function poll(site, path, headers, retry, deadline, signal, page = "") {
       missed = 0
       if (data && Object.keys(data).length) return data
     } catch (e) {
-      if (signal?.aborted) throw e
+      if (signal?.aborted || e instanceof TuringTokenUnavailableError) throw e
       if (!(e instanceof WBError)) {
         last = e
         if (++missed >= SIGN_IN.unanswered) throw unreached(site, e, missed)
@@ -4237,7 +4274,7 @@ async function browserSignIn(home, enterprise = "") {
       "X-No-Department-Info": "true",
     }, {})
   } catch (e) {
-    if (e instanceof WBError || e?.name === "AbortError") throw e
+    if (e instanceof WBError || e instanceof TuringTokenUnavailableError || e?.name === "AbortError") throw e
     throw unreached(site, e)
   }
   if (!state?.state || !state?.authUrl) throw new Error(`${site.name} gave no sign-in page`)
@@ -4806,6 +4843,7 @@ async function reissued(site, client, getAuth, a, began, asked = "a request") {
     const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client, said)
     return next.access !== a.access ? { a: next } : { why: "renewing it gave the same token", kind: "unknown" }
   } catch (e) {
+    if (e instanceof TuringTokenUnavailableError) throw e
     if (refreshRefused(e)) {
       // spent by someone else, who saved what it gave, or is saving it;
       // one refused before has been waited for already
@@ -5165,6 +5203,17 @@ const CN_WINDOWS = [
 // a plugin to declare. A refusal still wins, as it does with the switch off.
 const CN_ESTIMATE = "cn_flash_estimate"
 
+// AI_ESTIMATE is the WorkBuddy AI build's own switch (plugins#3096): its two
+// free token windows (deepseek's ~50M a day, kimi-k3.2-flash's ~25M in 5
+// hours) are set aside, shown only, so routing never sees them — an account
+// whose window resets soonest can't be preferred, a window that resets can't
+// be spent first, and a Free plan's only routed window is Credits, which every
+// account resets at the same month end. On, each is counted from this
+// machine's ledger against its measured cap and routed, as the China build's
+// are with CN_ESTIMATE (plugins#1806). Off by default: the ledger is this
+// machine's only, so an account also spent in WorkBuddy's app reads short.
+const AI_ESTIMATE = "ai_flash_estimate"
+
 // cnWindows are the China build's windows as the switch has them: off,
 // CN_WINDOWS as they are (refusedOnly); on, each counted and routed.
 function cnWindows(estimate) {
@@ -5179,6 +5228,17 @@ function cnWindows(estimate) {
     // cards cut a unit short ("tok…") beside the nine-digit numbers
     unit: "",
   }))
+}
+
+// aiWindows are WorkBuddy AI's windows as AI_ESTIMATE has them: off, the two
+// as they are — each card set aside, shown only (plugins#641); on, each
+// routed on the same sum, so routing sees the model's own window and its
+// reset (plugins#3096). The card's own words already say "(est.)", so
+// nothing is renamed here, and a vendor's refusal still wins either way
+// (windowCard).
+function aiWindows(estimate) {
+  if (!estimate) return [FREE_WINDOW_AI]
+  return [{ ...FREE_WINDOW_AI, routed: true }]
 }
 
 // WorkBuddy AI's window is deepseek-v4.1-flash's while WorkBuddy AI serves
@@ -7120,6 +7180,29 @@ function cnEstimateOption() {
   }
 }
 
+// aiEstimateOption is AI_ESTIMATE as magpie shows it in the provider's
+// editor, beside the China build's cnEstimateOption: the window it counts,
+// its size and length, and whom it is for.
+function aiEstimateOption() {
+  const days = `${FREE_WINDOW_AI.cap / 1e6}M`
+  return {
+    key: AI_ESTIMATE,
+    label: "Count the free model's token window",
+    description: `For accounts used only through this magpie. Counts WorkBuddy AI's free-model window from this computer's usage — deepseek-v4.1-flash's ${days} a day, as measured — and routes on it, so an account cap can sit on it. Use elsewhere isn't counted.`,
+    labels: {
+      zh: "统计免费模型的 token 窗口",
+      "zh-TW": "統計免費模型的 token 窗口",
+      ja: "無料モデルの token ウィンドウを数える",
+      de: "Token-Fenster der kostenlosen Modelle zählen",
+    },
+    descriptions: {
+      zh: `只适用于仅通过本机 magpie 使用的账号。按本机用量统计 WorkBuddy AI 的免费模型 token 窗口——实测 deepseek-v4.1-flash 每日 ${days}——并让路由看到它，于是可以把账号上限设在这个窗口上。在别处的用量不计入。`,
+      "zh-TW": `只適用於僅透過本機 magpie 使用的帳號。依本機用量統計 WorkBuddy AI 的免費模型 token 窗口——實測 deepseek-v4.1-flash 每日 ${days}——並讓路由看到它，於是可以在這個窗口上設定帳號上限。在別處的用量不計入。`,
+      ja: `この magpie だけで使うアカウント向けです。このコンピューターの使用量から WorkBuddy AI の無料モデル token ウィンドウ（実測で deepseek-v4.1-flash は 1 日 ${days}）を数え、ルーティングから見えるようにします。アカウントの上限をこのウィンドウに置けます。ほかでの使用は数えません。`,
+      de: `Nur für Konten, die allein über dieses magpie genutzt werden. Zählt WorkBuddy AIs kostenloses Token-Fenster aus der Nutzung dieses Computers (gemessen: ${days} pro Tag für deepseek-v4.1-flash) und routet darauf. Nutzung anderswo zählt nicht.`,
+    },
+  }
+}
 // FREE_ONLY is the switch that keeps an account off credits (#430): its
 // list holds only the models WorkBuddy serves at no cost (priceOf's free),
 // and a request for any other is answered here, never sent. A price that
@@ -7428,7 +7511,9 @@ function partType(body, name) {
 
 // wavPcm is a WAV recording as the 16 kHz mono PCM16 the live transcription
 // takes, null for anything else: PCM of 8, 16, 24 or 32 bits or 32-bit
-// floats, its channels mixed to one.
+// floats, its channels mixed to one. {error} is a WAV that isn't converted:
+// its rate is what the file says it is, and at 1 Hz a few KB are hours of
+// sound, hundreds of MB at 16 kHz.
 function wavPcm(bytes) {
   const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   if (b.length < 12 || b.toString("latin1", 0, 4) !== "RIFF" || b.toString("latin1", 8, 12) !== "WAVE") return null
@@ -7460,9 +7545,11 @@ function monoOf(data, { tag, channels, rate, bits }) {
     : tag === 3 && bits === 32 ? (at) => data.readFloatLE(at)
     : null
   if (!read || !channels || !rate) return null
-  if (tag === 1 && bits === 16 && channels === 1 && rate === SPOKEN_RATE) return data.subarray(0, data.length & ~1)
   const width = bits / 8
   const n = Math.floor(data.length / (width * channels))
+  if (rate < SPOKEN_SLOWEST) return { error: `the recording is at ${rate} Hz, too low for speech: send a WAV of ${SPOKEN_SLOWEST} Hz or more` }
+  if (n / rate > LIVE_LONGEST) return { error: `the recording is ${Math.round(n / rate / 60)} minutes long: send it in parts of ${LIVE_LONGEST / 60} minutes at most` }
+  if (tag === 1 && bits === 16 && channels === 1 && rate === SPOKEN_RATE) return data.subarray(0, data.length & ~1)
   const per = Math.max(1, rate / SPOKEN_RATE)
   const m = rate > SPOKEN_RATE ? Math.floor(n / per) : n
   const out = Buffer.alloc(m * 2)
@@ -7481,6 +7568,11 @@ function monoOf(data, { tag, channels, rate, bits }) {
 const LIVE_ASR = "/v2/audio/asr?model=cloud-asr-3"
 const LIVE_PIECE = SPOKEN_RATE * 2 * 0.2
 const LIVE_PACE = 10
+// SPOKEN_SLOWEST is the lowest rate a recording is taken at, in Hz (a
+// telephone's is 8000), LIVE_LONGEST the longest it may be, in seconds: two
+// hours are 230 MB at 16 kHz
+const SPOKEN_SLOWEST = 4000
+const LIVE_LONGEST = 2 * 3600
 const LIVE_QUIET = 30_000
 
 // liveHeaders are what the app opens the live transcription with: its own
@@ -7853,6 +7945,7 @@ function makePlugin(site) {
         if (lastGood.size > 64) lastGood.delete(lastGood.keys().next().value)
         return list
       } catch (e) {
+        if (e instanceof TuringTokenUnavailableError) throw e
         const good = lastGood.get(k)
         const stale = envMs("WORKBUDDY_CATALOG_STALE_MS", 300_000)
         if (!(magpie?.option?.(site.id, FREE_ONLY) === true) && good && Date.now() - good.at < stale) return good.list
@@ -7885,6 +7978,8 @@ function makePlugin(site) {
   // the China build's switch, off unless the user turns it on; the AI
   // build declares none (its window is counted already)
   const cnEstimate = () => !site.ai && magpie?.option?.(site.id, CN_ESTIMATE) === true
+  // WorkBuddy AI's free token windows counted and routed (AI_ESTIMATE)
+  const aiEstimate = () => site.ai && magpie?.option?.(site.id, AI_ESTIMATE) === true
   // on by default: magpie hands over the user's value, else the default;
   // OpenCode, with no magpie, has it on
   const dshOff = () => magpie?.option?.(site.id, HIDE_DSH) !== false
@@ -7937,7 +8032,7 @@ function makePlugin(site) {
       try {
         return await fetch(endpointOf(site, a) + path, { method: "POST", headers, body: b, signal: init?.signal })
       } catch (e) {
-        if (init?.signal?.aborted) throw e
+        if (init?.signal?.aborted || e instanceof TuringTokenUnavailableError) throw e
         return mark(speechFailure(502, `${site.name} didn't answer the ${what} request: ${e?.message ?? e}`, "api_error"))
       }
     }
@@ -7980,7 +8075,8 @@ function makePlugin(site) {
     let hear = async () => ask("/agenttool/v1/asr", await withDeviceToken(site, a, speechHeaders(a, false)), asked.form)
     if (site.liveSpeech) {
       const pcm = wavPcm(new Uint8Array(await asked.form.get("audio").arrayBuffer()))
-      if (!pcm) return speechFailure(400, `${site.name} transcribes WAV recordings (PCM, any rate); this file isn't one. Convert it to WAV and send it again`)
+      if (!pcm) return speechFailure(400, `${site.name} transcribes WAV recordings (PCM, 4 kHz or more); this file isn't one. Convert it to WAV and send it again`)
+      if (pcm.error) return speechFailure(400, pcm.error)
       if (!pcm.length) return speechFailure(400, "the recording has no sound in it")
       hear = () => heardLive(site, a, pcm, { signal: init?.signal })
     }
@@ -8117,7 +8213,7 @@ function makePlugin(site) {
         },
         // the China build's deepseek-v4.1-flash window counted from this
         // machine's ledger and routed on (CN_ESTIMATE, plugins#1806)
-        ...(site.ai ? [] : [cnEstimateOption(), growthOption(), compensationOption()]),
+        ...(site.ai ? [aiEstimateOption()] : [cnEstimateOption(), growthOption(), compensationOption()]),
       ],
       async loader(getAuth) {
         const auth = await getAuth()
@@ -8128,7 +8224,7 @@ function makePlugin(site) {
           // Messages. A provider-wide base would put /messages under /v2.
           baseURL: "",
           apiKey: "",
-          async fetch(input, init) {
+          fetch: withTuringErrorResponse(async (input, init) => {
             const stored = await getAuth()
             await pace(site.id + "\n" + (stored?.uid ?? ""))
             const keyed = stored?.type === "api" ? keyAccount(stored) : null
@@ -8448,7 +8544,7 @@ function makePlugin(site) {
             const conv = headers.get("X-Conversation-ID") ?? ""
             const t = step && conv ? { ...step, conv, turn: headers.get("X-Conversation-Request-ID") ?? "", message: headers.get("X-Conversation-Message-ID") ?? "" } : null
             return kept(t ? reporting(site, a, t, told) : told, res.ok ? accepted(site, a, "a chat") : renewed ? "renewed" : "kept")
-          },
+          }),
         }
       },
       // the account's credits, as magpie's built-in showed them; each
@@ -8588,7 +8684,7 @@ function makePlugin(site) {
             // known is the list spareFree read for this poll: no request
             // of its own (none read: shown, as the card names its model and
             // says it is an estimate)
-            const wins = site.ai ? [FREE_WINDOW_AI].filter((w) => aiWindowApplies(known, w)) : cnWindows(cnEstimate())
+            const wins = site.ai ? aiWindows(aiEstimate()).filter((w) => aiWindowApplies(known, w)) : cnWindows(cnEstimate())
             for (const win of wins) {
               const rows = await freeWindowRows(account, Date.now(), process.cwd(), process.env, homedir(), win)
               // CN_ESTIMATE on: a routed card from the sum, or unknown
@@ -8898,4 +8994,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { accepted, bareSaid, anewSaid, anewHeld, renewedRefused, refusedAnew, noted, nearKey, accountCredits, noSummary, SUMMARY, ENTERPRISE_USAGE, enterpriseHost, enterpriseNameOf, domainBuild, idleWindowOf, meterRefusal, edgeRefused, wavPcm, monoOf, heardText, heardLive, liveHeaders, LIVE_ASR, WBError, invalidKey, tokenDigest, invalidAt, keepInvalid, dropInvalid, signInGone, signInUnsure, refreshRefused, refusedOnce, refusedSignIn, refusedKey, refusedRefresh, unsure, unsureRefused, unsureWaiting, unsureWords, UNSURE_MOST, failed, aged, agedTurn, agedTurns, AGED_GAP_MS, savedElsewhere, retryWait, unsentWhy, stampOf, givenUpSaid, refusedSaid, refusedWhy, redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, meterAsked, withDeviceToken, getDeviceToken, shouldSendDeviceToken, resetDeviceTokenState, __setDeviceTokenHooks, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, renew, inLock, heldNewer, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { AI_ESTIMATE, aiWindows, aiEstimateOption, TuringTokenUnavailableError, withTuringErrorResponse, turingFailOpen, accepted, bareSaid, anewSaid, anewHeld, renewedRefused, refusedAnew, noted, nearKey, accountCredits, noSummary, SUMMARY, ENTERPRISE_USAGE, enterpriseHost, enterpriseNameOf, domainBuild, idleWindowOf, meterRefusal, edgeRefused, wavPcm, monoOf, heardText, heardLive, liveHeaders, LIVE_ASR, WBError, invalidKey, tokenDigest, invalidAt, keepInvalid, dropInvalid, signInGone, signInUnsure, refreshRefused, refusedOnce, refusedSignIn, refusedKey, refusedRefresh, unsure, unsureRefused, unsureWaiting, unsureWords, UNSURE_MOST, failed, aged, agedTurn, agedTurns, AGED_GAP_MS, savedElsewhere, retryWait, unsentWhy, stampOf, givenUpSaid, refusedSaid, refusedWhy, redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, meterAsked, withDeviceToken, getDeviceToken, shouldSendDeviceToken, resetDeviceTokenState, __setDeviceTokenHooks, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, renew, inLock, heldNewer, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }

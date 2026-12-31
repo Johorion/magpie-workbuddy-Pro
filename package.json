@@ -1,6 +1,6 @@
 {
   "name": "@johorion/magpie-workbuddy",
-  "version": "0.3.22",
+  "version": "0.3.23",
   "description": "WorkBuddy 国内版 + 国际版一个包两个供应商 for Magpie：与客户端版本对齐、登录续期、设备身份、节流与隐藏型号。",
   "type": "module",
   "main": "./opencode.mjs",

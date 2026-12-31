@@ -313,6 +313,18 @@ function profileEnvFor(key) {
   return { USERPROFILE: root, HOME: root, LOCALAPPDATA: local, APPDATA: roaming, TEMP: temp, TMP: temp }
 }
 
+// appHostFor finds the staged Electron binary next to the SDK:
+// <root>\versions\<ver>\resources\app.asar.unpacked\native\turing-sdk
+// -> <root>\versions\<ver>\WorkBuddy-app.exe.
+function appHostFor(sdkDir) {
+  try {
+    const exe = join(sdkDir, "..", "..", "..", "..", "..", "WorkBuddy-app.exe")
+    return statSync(exe).isFile() ? exe : ""
+  } catch {
+    return ""
+  }
+}
+
 function mintViaWorker(sdkDir, runtime, key) {
   return new Promise((resolve, reject) => {
     const env = {
@@ -325,9 +337,20 @@ function mintViaWorker(sdkDir, runtime, key) {
       TURING_TIMEOUT_MS: "10000",
     }
     if (key && isolationEnabled()) Object.assign(env, profileEnvFor(key))
+    const host = appHostFor(sdkDir)
     let child
     try {
-      if (runtime.cmd) {
+      if (host) {
+        // TuringShieldSDK.dll attests the host executable that loads it. A
+        // node.exe host signs a token that a CN chat accepts (200) and then
+        // the session is revoked asynchronously seconds later (12153);
+        // running the worker inside the official Tencent-signed Electron
+        // binary (ELECTRON_RUN_AS_NODE=1) keeps the session alive
+        // (dsh-workbuddy-bridge#67, #70).
+        child = spawn(host, [WORKER, "token"], {
+          env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        })
+      } else if (runtime.cmd) {
         // .cmd wrapper: go through cmd.exe with explicit quoting (no shell:true)
         const line = `""${runtime.file}" "${WORKER}" token"`
         child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line], {

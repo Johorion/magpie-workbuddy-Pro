@@ -25,6 +25,7 @@ function resetEnv() {
   delete process.env.WORKBUDDY_DEVICE_TOKEN
   delete process.env.MAGPIE_WORKBUDDY_DEVICE_TOKEN
   process.env.WORKBUDDY_TURING_SDK_DIR = join(dir, "no-sdk")
+  delete process.env.WORKBUDDY_TURING_HOST
   __setDeviceTokenHooks({})
 }
 
@@ -227,6 +228,8 @@ test("win32/darwin prefer a local SDK over the remote URL", async () => {
     resetEnv()
     setPlatform("win32")
     process.env.WORKBUDDY_TURING_SDK_DIR = sdk
+    // a host exe is required on win32 (node-hosted tokens get revoked, 12153)
+    process.env.WORKBUDDY_TURING_HOST = process.execPath
     process.env.WORKBUDDY_TURING_URL = srv.url
     process.env.WORKBUDDY_TURING_KEY = "k"
     assert.equal(await getDeviceToken(), LOCAL_TOKEN)

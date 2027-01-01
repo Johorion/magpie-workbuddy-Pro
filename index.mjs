@@ -17,7 +17,7 @@ import { createGunzip, gzipSync } from "node:zlib"
 import { createGrowth } from "./src/workbuddy/growth.mjs"
 import { fetchCompensation, claimCompensation } from "./src/workbuddy/bonus.mjs"
 import { redactText as redactShared } from "./src/redact.mjs"
-import { __setDeviceTokenHooks, getDeviceToken, resetDeviceTokenState, shouldSendDeviceToken } from "./src/workbuddy/turing.mjs"
+import { __setDeviceTokenHooks, getDeviceToken, resetDeviceTokenState, shouldSendDeviceToken, resolveSdk } from "./src/workbuddy/turing.mjs"
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
 // asking every poll ms for at most total ms, each ask given ask ms to be
@@ -168,6 +168,55 @@ const SITES = {
     // take them (see textOnly): the ids a chat was seen to filter, by name
     noImages: new Set(["glm-5.3", "glm-5.2"]),
   },
+}
+
+// ---- installed client versions ---------------------------------------------
+// The desktop a request claims to be is the one installed here, when it is
+// newer than the version this plugin names: WorkBuddy 5.14.2 installs under
+// versions/<ver>/resources/app.asar.unpacked/cli/package.json as
+// @genie/agent-cli 2.191.1, whose UA is
+// "WorkBuddy/5.14.2 WorkBuddy/5.14.2 CLI/2.191.1". WORKBUDDY_APP_VERSION /
+// WORKBUDDY_CLI_VERSION override the China build's, WORKBUDDY_AI_APP_VERSION
+// / WORKBUDDY_AI_CLI_VERSION the AI build's. Ignored when not a version.
+const VERSION_TEXT = /^\d+\.\d+\.\d+$/
+function newerVersion(candidate, fallback) {
+  if (!VERSION_TEXT.test(candidate ?? "") || !VERSION_TEXT.test(fallback ?? "")) return false
+  const a = candidate.split(".").map(Number)
+  const b = fallback.split(".").map(Number)
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i]
+  return false
+}
+function installedClientVersion() {
+  if (process.env.NODE_ENV === "test") return {}
+  const out = {}
+  try {
+    const { dir } = resolveSdk()
+    if (!dir) return out
+    const m = String(dir).replace(/\\/g, "/").match(/\/versions\/(\d+\.\d+\.\d+)\//)
+    if (m && VERSION_TEXT.test(m[1])) out.app = m[1]
+    const pj = JSON.parse(readFileSync(join(dir, "..", "..", "cli", "package.json"), "utf8"))
+    if (pj?.name === "@genie/agent-cli" && VERSION_TEXT.test(pj?.version || "")) out.cli = pj.version
+  } catch {}
+  return out
+}
+function clientVersionOf(site, local) {
+  const ai = site.id === "workbuddy-ai"
+  const names = ai ? ["WORKBUDDY_AI_APP_VERSION", "WORKBUDDY_AI_CLI_VERSION"] : ["WORKBUDDY_APP_VERSION", "WORKBUDDY_CLI_VERSION"]
+  const pick = (name, fallback, key) => {
+    const forced = typeof process.env[name] === "string" ? process.env[name].trim() : ""
+    if (VERSION_TEXT.test(forced)) return forced
+    const installed = local?.[key] ?? ""
+    return newerVersion(installed, fallback) ? installed : fallback
+  }
+  return { app: pick(names[0], site.app, "app"), cli: pick(names[1], site.cli, "cli") }
+}
+{
+  const local = installedClientVersion()
+  for (const site of Object.values(SITES)) {
+    const v = clientVersionOf(site, site.id === "workbuddy" ? local : undefined)
+    site.app = v.app
+    site.cli = v.cli
+  }
 }
 
 // A model's context is its config's maxInputTokens, on both sites. 0.2.7
@@ -4762,6 +4811,29 @@ const edgeCodes = new WeakMap()
 // sign-in (magpie's check-in, モモコ on Discord).
 const invalidToken = (res) => res?.status === 401 && /invalid_token/i.test(res.headers.get("www-authenticate") ?? "")
 
+// refusalCode is the WorkBuddy error code a chat's 401 names, 0 when it
+// names none: the billing API's behind an edgeRefused (edgeCodes), else the
+// JSON body's, read from a copy as meter reads one. A page, an empty body
+// and one that can't be read within CODE_MS name none, so no refresh token
+// is spent on what isn't known to refuse the sign-in (plugins#2156, #3100).
+const CODE_MS = 5000
+async function refusalCode(res) {
+  if (edgeCodes.has(res)) return edgeCodes.get(res)
+  if (/text\/html/i.test(res.headers.get("content-type") ?? "")) return 0
+  let timer
+  try {
+    const late = new Promise((done) => (timer = setTimeout(done, CODE_MS, "")))
+    return Number.parseInt(JSON.parse(await Promise.race([res.clone().text(), late]))?.code, 10) || 0
+  } catch {
+    return 0
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// refusedBy says in magpie's log what made a 401 a refusal of the sign-in.
+const refusedBy = (tokenRefused, code) => (tokenRefused ? "with invalid_token" : code ? `with code ${code}` : "without invalid_token or a code")
+
 // GONE_WORDS are WorkBuddy's words for a sign-in that can't come back:
 // "refresh token failed:idsvc token: invalid_grant: refresh token revoked
 // (http 401)" in every report of one (plugins#2156, #2228), "12153:refresh
@@ -4817,7 +4889,7 @@ const signInUnsure = (e) =>
 // renewed here (desktopHeld) is let go, but its refresh token is never
 // spent for a refusal, which would sign the app itself out (see
 // desktopSignIn).
-async function reissued(site, client, getAuth, a, began, asked = "a request") {
+async function reissued(site, client, getAuth, a, began, asked = "a request", by = "without invalid_token or a code") {
   if (a.source === "desktop") {
     desktopHeld.delete(site.id + "|" + a.uid)
     const d = readDesktop(site)
@@ -4838,7 +4910,7 @@ async function reissued(site, client, getAuth, a, began, asked = "a request") {
   // its last renewal's token was refused a moment ago, or too many were
   const held = anewHeld(site, a)
   if (held) return anewSaid(held)
-  const said = { client, why: `${asked} was refused (401)` }
+  const said = { client, why: `${asked} was refused (401) ${by}` }
   try {
     const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client, said)
     return next.access !== a.access ? { a: next } : { why: "renewing it gave the same token", kind: "unknown" }
@@ -8044,7 +8116,7 @@ function makePlugin(site) {
       }
       await res.body?.cancel().catch(() => {})
       if (a.source === "key") return mark(keyRefused(site, true))
-      const r = await reissued(site, client, getAuth, a, stored?.access, "a speech request")
+      const r = await reissued(site, client, getAuth, a, stored?.access, "a speech request", refusedBy(true))
       if (!r.a) return mark(signedOut(site, a, r.why, gone(a, r, true)))
       a = r.a
       const again = await send()
@@ -8387,8 +8459,9 @@ function makePlugin(site) {
                 ours.add(r)
                 return r
               }
-              // A bare 401 without invalid_token (an HTML 401 page, or an edgeRefused
-              // answer built from a bare, codeless meter 401 after a 550/reset) is not
+              // A bare 401 without invalid_token or a WorkBuddy code (an HTML 401
+              // page, an empty or codeless answer, or an edgeRefused one built from
+              // a bare, codeless meter 401 after a 550/reset) is not
               // WorkBuddy's word that the access token was refused — WorkBuddy's own
               // paths answer bare 401s on accepted sign-ins too (invalidToken's note),
               // and README's own rule leaves the account as it is on one. Never spend
@@ -8398,7 +8471,9 @@ function makePlugin(site) {
               // on settle timers; otherwise pass the 401 back kept. Desktop sign-ins
               // (reissued rereads the app's file), invalid_token or WorkBuddy-coded
               // 401s, and sign-ins with no refresh token to spend go on as before.
-              if (refreshable(a) && a.source !== "desktop" && !invalidToken(res) && (edgeCodes.get(res) === 0 || /text\/html/i.test(res.headers.get("content-type") ?? ""))) {
+              const tokenRefused = invalidToken(res)
+              const code = tokenRefused ? 0 : await refusalCode(res)
+              if (refreshable(a) && a.source !== "desktop" && !tokenRefused && !code) {
                 bareSaid(site, client, a, "a chat")
                 const newer = resendable(b) ? await savedElsewhere(getAuth, [stored?.access, a.access].filter(Boolean)).catch(() => null) : null
                 if (!newer || newer.access === a.access) return kept(res, "kept")
@@ -8414,8 +8489,8 @@ function makePlugin(site) {
               }
               if (!resendable(b)) return res
               await res.body?.cancel().catch(() => {})
-              const r = await reissued(site, client, getAuth, a, stored.access, "a chat")
-              if (!r.a) return out(r.why, gone(a, r, invalidToken(res)), res)
+              const r = await reissued(site, client, getAuth, a, stored.access, "a chat", refusedBy(tokenRefused, code))
+              if (!r.a) return out(r.why, gone(a, r, tokenRefused), res)
               renewed = true
               a = r.a
               sign(site, a, headers)
@@ -8594,7 +8669,7 @@ function makePlugin(site) {
                 return { error: `${site.name} answered the usage read with a 401 on the already-saved token too; the sign-in is kept`, signIn: "kept" }
               }
             } else {
-              const r = await reissued(site, client, getAuth, a, auth.access, "a usage read")
+              const r = await reissued(site, client, getAuth, a, auth.access, "a usage read", refusedBy(e.invalidToken, e.code))
               if (!r.a) return { error: refusedText(site, a, r.why), signIn: gone(a, r, e.invalidToken) ? "expired" : "kept" }
               a = r.a
               try {
@@ -8994,4 +9069,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { AI_ESTIMATE, aiWindows, aiEstimateOption, TuringTokenUnavailableError, withTuringErrorResponse, turingFailOpen, accepted, bareSaid, anewSaid, anewHeld, renewedRefused, refusedAnew, noted, nearKey, accountCredits, noSummary, SUMMARY, ENTERPRISE_USAGE, enterpriseHost, enterpriseNameOf, domainBuild, idleWindowOf, meterRefusal, edgeRefused, wavPcm, monoOf, heardText, heardLive, liveHeaders, LIVE_ASR, WBError, invalidKey, tokenDigest, invalidAt, keepInvalid, dropInvalid, signInGone, signInUnsure, refreshRefused, refusedOnce, refusedSignIn, refusedKey, refusedRefresh, unsure, unsureRefused, unsureWaiting, unsureWords, UNSURE_MOST, failed, aged, agedTurn, agedTurns, AGED_GAP_MS, savedElsewhere, retryWait, unsentWhy, stampOf, givenUpSaid, refusedSaid, refusedWhy, redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, meterAsked, withDeviceToken, getDeviceToken, shouldSendDeviceToken, resetDeviceTokenState, __setDeviceTokenHooks, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, renew, inLock, heldNewer, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { AI_ESTIMATE, aiWindows, aiEstimateOption, TuringTokenUnavailableError, withTuringErrorResponse, turingFailOpen, accepted, bareSaid, anewSaid, anewHeld, renewedRefused, refusedAnew, noted, nearKey, accountCredits, noSummary, SUMMARY, ENTERPRISE_USAGE, enterpriseHost, enterpriseNameOf, domainBuild, idleWindowOf, meterRefusal, edgeRefused, wavPcm, monoOf, heardText, heardLive, liveHeaders, LIVE_ASR, WBError, invalidKey, tokenDigest, invalidAt, keepInvalid, dropInvalid, signInGone, signInUnsure, refusalCode, refusedBy, refreshRefused, refusedOnce, refusedSignIn, refusedKey, refusedRefresh, unsure, unsureRefused, unsureWaiting, unsureWords, UNSURE_MOST, failed, aged, agedTurn, agedTurns, AGED_GAP_MS, savedElsewhere, retryWait, unsentWhy, stampOf, givenUpSaid, refusedSaid, refusedWhy, redactText, modelMarkedUnavailable, upstreamTagOf, contextTagOf, publicIdOf, upstreamIdOf, publicNameOf, echoBack, echoed, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, qimeiOf, deviceOf, pace, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, meterAsked, withDeviceToken, getDeviceToken, shouldSendDeviceToken, resetDeviceTokenState, __setDeviceTokenHooks, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, renew, inLock, heldNewer, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }

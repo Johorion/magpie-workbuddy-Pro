@@ -62,6 +62,8 @@ function launchServer(port, extraEnv = {}, extraArgs = []) {
       TURING_REMOTE_KEY: "",
       TURING_REMOTE_KEY_FILE: "",
       WORKBUDDY_TURING_SDK_DIR: SDK,
+      // on win32 a host exe is required (node-hosted tokens get revoked, 12153)
+      WORKBUDDY_TURING_HOST: process.execPath,
       TURING_PRODUCT_VERSION: "5.13.2",
       ...extraEnv,
     },

@@ -313,16 +313,23 @@ function profileEnvFor(key) {
   return { USERPROFILE: root, HOME: root, LOCALAPPDATA: local, APPDATA: roaming, TEMP: temp, TMP: temp }
 }
 
-// appHostFor finds the staged Electron binary next to the SDK:
+// appHostFor finds the staged Electron binary above the SDK:
 // <root>\versions\<ver>\resources\app.asar.unpacked\native\turing-sdk
-// -> <root>\versions\<ver>\WorkBuddy-app.exe.
-function appHostFor(sdkDir) {
+// -> <root>\versions\<ver>\WorkBuddy-app.exe (4 levels up, not 5: the 5-up
+// path is versions\WorkBuddy-app.exe, which doesn't exist, so appHostFor
+// used to fall back to a node-hosted worker every time).
+export function appHostFor(sdkDir) {
   try {
-    const exe = join(sdkDir, "..", "..", "..", "..", "..", "WorkBuddy-app.exe")
-    return statSync(exe).isFile() ? exe : ""
-  } catch {
-    return ""
-  }
+    let dir = sdkDir
+    for (let i = 0; i < 6; i++) {
+      dir = dirname(dir)
+      const exe = join(dir, "WorkBuddy-app.exe")
+      try {
+        if (statSync(exe).isFile()) return exe
+      } catch {}
+    }
+  } catch {}
+  return ""
 }
 
 function mintViaWorker(sdkDir, runtime, key) {
@@ -337,7 +344,9 @@ function mintViaWorker(sdkDir, runtime, key) {
       TURING_TIMEOUT_MS: "10000",
     }
     if (key && isolationEnabled()) Object.assign(env, profileEnvFor(key))
-    const host = appHostFor(sdkDir)
+    // WORKBUDDY_TURING_HOST lets a caller name the host exe explicitly (tests,
+    // or an install whose WorkBuddy-app.exe lives elsewhere).
+    const host = appHostFor(sdkDir) || String(process.env.WORKBUDDY_TURING_HOST ?? "").trim()
     let child
     try {
       if (host) {
@@ -350,14 +359,24 @@ function mintViaWorker(sdkDir, runtime, key) {
         child = spawn(host, [WORKER, "token"], {
           env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
         })
-      } else if (runtime.cmd) {
+      } else if (process.platform === "win32") {
+        // No Tencent-signed host exe: a node.exe worker signs a token that a
+        // CN chat answers 200 to and then revokes seconds later (12153,
+        // dsh-workbuddy-bridge#67, #70). Fail closed instead; the caller
+        // reports 503 and keeps the saved sign-in.
+        reject(new Error("WorkBuddy-app.exe host not found next to the turing-sdk; refusing to sign with node (12153)"))
+        return
+      } else if (runtime?.cmd) {
         // .cmd wrapper: go through cmd.exe with explicit quoting (no shell:true)
         const line = `""${runtime.file}" "${WORKER}" token"`
         child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line], {
           env, windowsHide: true, windowsVerbatimArguments: true, stdio: ["ignore", "pipe", "pipe"],
         })
-      } else {
+      } else if (runtime?.file) {
         child = spawn(runtime.file, [WORKER, "token"], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+      } else {
+        reject(new Error("no node runtime found (set WORKBUDDY_NODE_BIN)"))
+        return
       }
     } catch (e) {
       reject(new Error(`worker spawn failed: ${sanitize(e?.code || e?.message || e)}`))
@@ -452,8 +471,12 @@ async function mintOnce(key, st) {
       if (canLocal) {
         const { dir, why } = resolveSdk()
         if (dir) {
+          // The official WorkBuddy-app.exe is the host that makes the token
+          // valid (it attests the host exe); a node binary is only needed
+          // where no host exe exists. Don't require node first: a bun host
+          // with no node in PATH still has the official host.
           const runtime = nodeRuntime()
-          if (!runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)", st)
+          if (!appHostFor(dir) && !runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)", st)
           token = await mintViaWorker(dir, runtime, key)
         } else if (remote) {
           token = await remoteMint(key)
@@ -495,7 +518,7 @@ export async function getDeviceToken(accountKey) {
     if (st.cached && t - st.cached.at < DEVICE_TOKEN_TTL_MS) return st.cached.token
     if (t < st.backoffUntil) return st.cached?.token ?? null
     if (!st.inflight) {
-      st.inflight = mintOnce(key, st).finally(() => { st.inflight = null })
+      st.inflight = queuedMint(key, st).finally(() => { st.inflight = null })
     }
     const fresh = await st.inflight
     if (fresh) return fresh
@@ -505,4 +528,16 @@ export async function getDeviceToken(accountKey) {
     const t = nowMs()
     return st.cached && t - st.cached.at < DEVICE_TOKEN_HARD_MS ? st.cached.token : null
   }
+}
+
+// One mint at a time across all accounts: the TuringShield SDK's native
+// boundary (CreatePrivateNamespace / CreatePrivateMutex) is single-instance
+// per host, and two Electron workers at once can collide on it. Each
+// account still has its own cache slot (states), this only serializes the
+// expensive spawn.
+let mintQueue = Promise.resolve()
+function queuedMint(key, st) {
+  const run = mintQueue.then(() => mintOnce(key, st))
+  mintQueue = run.then(() => undefined, () => undefined)
+  return run
 }

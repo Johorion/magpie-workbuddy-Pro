@@ -22,7 +22,7 @@ import { readFileSync } from "node:fs"
 import http from "node:http"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { DEVICE_TOKEN_TTL_MS, resolveSdk } from "../src/workbuddy/turing.mjs"
+import { DEVICE_TOKEN_TTL_MS, appHostFor, resolveSdk } from "../src/workbuddy/turing.mjs"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const WORKER = join(HERE, "..", "src", "workbuddy", "turing-worker.cjs")
@@ -121,9 +121,22 @@ function mintViaWorker() {
       TURING_KEYCHAIN_STORAGE: "false",
       TURING_TIMEOUT_MS: "10000",
     }
+    // TuringShieldSDK.dll attests the host exe that loads it. A node.exe host
+    // signs a token the CN backend accepts (200) and then revokes seconds
+    // later (12153); host inside the Tencent-signed WorkBuddy-app.exe with
+    // ELECTRON_RUN_AS_NODE=1 (dsh-workbuddy-bridge#67, #70).
+    const host = appHostFor(dir) || String(process.env.WORKBUDDY_TURING_HOST ?? "").trim()
+    if (!host && process.platform === "win32") {
+      reject(new Error("WorkBuddy-app.exe host not found next to the turing-sdk; refusing to sign with node (12153)"))
+      return
+    }
     let child
     try {
-      child = spawn(process.execPath, [WORKER, "token"], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+      if (host) {
+        child = spawn(host, [WORKER, "token"], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+      } else {
+        child = spawn(process.execPath, [WORKER, "token"], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+      }
     } catch (e) {
       reject(new Error(`worker spawn failed: ${sanitize(e?.code || e?.message || e)}`))
       return

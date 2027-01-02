@@ -404,14 +404,7 @@ async function call(site, method, path, headers = {}, body, signal = AbortSignal
       route === "/v2/plugin/auth/token/refresh" ||
       route === "/v2/plugin/login/account")
   ) {
-    try {
-      await withDeviceToken(site, account ?? {}, reqHeaders)
-    } catch (e) {
-      // 登录（OAuth state / token / login-account）和续期在没有设备令牌时照常走：
-      // 本机没装 WorkBuddy、也没有远程签票机时，浏览器登录仍能完成（不带
-      // X-Device-Token）；chat 等由 withDeviceToken 保持 fail-closed，不会裸发。
-      if (!(e instanceof TuringTokenUnavailableError)) throw e
-    }
+    await withDeviceToken(site, account ?? {}, reqHeaders)
   }
   const res = await fetch(site.endpoint + path, {
     method,
@@ -8591,16 +8584,6 @@ function makePlugin(site) {
               if (again) {
                 keep(endsAfterTools, site.id, "afterTools", model)
                 res = await send(again)
-              } else if (res.status === 400 && /the request parameters were rejected by the model provider/i.test(text)) {
-                // A model provider can turn a valid request away for a
-                // moment: 400 11133 "Invalid request parameters: the request
-                // parameters were rejected by the model provider" with no
-                // parameter named. The same request rebuilt from its DSH
-                // session (191 messages, 100 tools, 21 images) answered 200
-                // both streamed and not (2027-01-02 00:04, kimi-k3.2-flash).
-                // Send the same body once more, after a short pause.
-                await new Promise((r) => setTimeout(r, 400))
-                res = await send(body)
               } else if (res.status === 400) {
                 res = new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
               }

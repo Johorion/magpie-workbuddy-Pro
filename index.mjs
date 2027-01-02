@@ -8584,6 +8584,16 @@ function makePlugin(site) {
               if (again) {
                 keep(endsAfterTools, site.id, "afterTools", model)
                 res = await send(again)
+              } else if (res.status === 400 && /the request parameters were rejected by the model provider/i.test(text)) {
+                // A model provider can turn a valid request away for a
+                // moment: 400 11133 "Invalid request parameters: the request
+                // parameters were rejected by the model provider" with no
+                // parameter named. The same request rebuilt from its DSH
+                // session (191 messages, 100 tools, 21 images) answered 200
+                // both streamed and not (2027-01-02 00:04, kimi-k3.2-flash).
+                // Send the same body once more, after a short pause.
+                await new Promise((r) => setTimeout(r, 400))
+                res = await send(body)
               } else if (res.status === 400) {
                 res = new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
               }

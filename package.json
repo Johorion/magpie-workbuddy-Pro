@@ -17,7 +17,8 @@
     "LICENSE",
     "src",
     "scripts",
-    "tests"
+    "tests",
+    "docs"
   ],
   "keywords": [
     "opencode",

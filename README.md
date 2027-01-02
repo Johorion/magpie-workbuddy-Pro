@@ -2,6 +2,8 @@
 
 安装：`magpie plugin add github:Johorion/magpie-workbuddy-Pro`
 
+防掉登录（12153）实现说明：[docs/防掉登录.md](docs/防掉登录.md)
+
 国内版非 API Key 请求（chat、`/v3/config`、billing meter、speech）以及 OAuth 登录/续期（state/token/refresh/login-account）会自动注入腾讯图灵盾 `X-Device-Token`；国际版与 API Key 跳过，找不到 WorkBuddy 5.13+ 的 Turing SDK 时自动降级为原行为，设置 `WORKBUDDY_DEVICE_TOKEN=off` 可关闭注入。
 
 一个包两个供应商：`workbuddy` = 国内版（copilot.tencent.com，5.13.2 / CLI 2.185.0），`workbuddy-ai` = 国际版（www.workbuddy.ai，5.13.4 / CLI 2.185.0）。登录方式：浏览器 / 桌面 / API Key；含登录续期、每装机设备身份、X-Trace-ID、qimei36 与请求节流。

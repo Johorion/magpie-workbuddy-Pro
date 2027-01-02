@@ -4922,10 +4922,10 @@ async function reissued(site, client, getAuth, a, began, asked = "a request", by
       const saved = await newer(!e.known)
       if (saved) return { a: saved }
       // confirmed not saved by another process: record the refusal now
+      const why = `it refused the refresh token too (${e.said ?? e.message})`
       refusedOnce(site, a, e)
       const k = refusedKey(site, a.refresh)
       if (refusedRefresh.has(k)) refusedRefresh.set(k, { ...refusedRefresh.get(k), access: a.access, why })
-      const why = `it refused the refresh token too (${e.said ?? e.message})`
       const at = refusedRefresh.get(k)?.at
       // the chat went and was refused now, but the refresh token's refusal
       // is the one known before: said with its time, not as a new one

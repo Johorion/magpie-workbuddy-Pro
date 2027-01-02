@@ -182,6 +182,10 @@ function windowsRegistryRoots() {
 // its resources directory.
 function* installRoots() {
   if (process.platform === "win32") {
+    // 插件自带的 WorkBuddy 便携宿主 + 图灵盾 SDK：
+    // <插件目录>/vendor/workbuddy/versions/<ver>/resources/app.asar.unpacked/native/turing-sdk
+    // （同一版本目录下放 WorkBuddy-app.exe）。有它就不用装 WorkBuddy 桌面端。
+    yield join(dirname(fileURLToPath(import.meta.url)), "..", "..", "vendor", "workbuddy")
     for (const root of windowsRegistryRoots()) yield root
     const custom = String(process.env.WORKBUDDY_APP_PATH ?? "").trim()
     if (custom) yield custom

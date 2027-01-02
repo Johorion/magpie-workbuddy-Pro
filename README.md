@@ -8,6 +8,12 @@
 
 一个包两个供应商：`workbuddy` = 国内版（copilot.tencent.com，5.13.2 / CLI 2.185.0），`workbuddy-ai` = 国际版（www.workbuddy.ai，5.13.4 / CLI 2.185.0）。登录方式：浏览器 / 桌面 / API Key；含登录续期、每装机设备身份、X-Trace-ID、qimei36 与请求节流。
 
+## 0.3.27 没装 WorkBuddy 桌面端也能登录
+
+- OAuth 登录 / 续期端点（`auth/state`、`auth/token`、`token/refresh`、`login/account`）在取不到 `X-Device-Token` 时不再拦截：**不带该头照常发送**，浏览器登录能完成（本机没装 WorkBuddy、也没配远程签票机时）。
+- chat / config / billing / speech 仍 fail-closed（503 `turing_token_unavailable`，登录态保留）。要真正聊天：配 `WORKBUDDY_TURING_URL` + `WORKBUDDY_TURING_KEY` 指向另一台装了 WorkBuddy 的签票机（`scripts/turing-server.mjs`，如 `http://192.168.5.9:4618/token`），或在那台机器装 WorkBuddy 桌面端。
+- 测试新增 `tests/login-without-token.test.mjs`；全量 65 pass / 0 fail。
+
 ## 0.3.26 上游瞬时参数拒绝重试
 
 - chat 返回 `<code>11133</code>` 且错误文本为 `the request parameters were rejected by the model provider`（无参数名，如 `model provider's code 400101`）时，等 400ms 用同一 body 重发一次；第二次仍是 400 就按原样返回。

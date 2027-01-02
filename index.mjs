@@ -404,7 +404,14 @@ async function call(site, method, path, headers = {}, body, signal = AbortSignal
       route === "/v2/plugin/auth/token/refresh" ||
       route === "/v2/plugin/login/account")
   ) {
-    await withDeviceToken(site, account ?? {}, reqHeaders)
+    try {
+      await withDeviceToken(site, account ?? {}, reqHeaders)
+    } catch (e) {
+      // 登录（OAuth state / token / login-account）和续期在没有设备令牌时照常走：
+      // 本机没装 WorkBuddy、也没有远程签票机时，浏览器登录仍能完成（不带
+      // X-Device-Token）；chat 等由 withDeviceToken 保持 fail-closed，不会裸发。
+      if (!(e instanceof TuringTokenUnavailableError)) throw e
+    }
   }
   const res = await fetch(site.endpoint + path, {
     method,

@@ -336,14 +336,46 @@ export function appHostFor(sdkDir) {
   return ""
 }
 
-function mintViaWorker(sdkDir, runtime, key) {
+// stubKit finds the plugin-shipped Windows stub host kit:
+//   <plugin>/src/workbuddy/stub-kit/
+//     hook.dll  inject.exe  sig.der  host/WorkBuddy-app.exe (4 KB PE header)
+//     turing-sdk/  (index.cjs, build/Release/{turing_sdk.node, TuringShieldSDK.dll, variant})
+// It lets TuringShieldSDK.dll sign X-Device-Token for a WorkBuddy-shaped host
+// without the 195 MB official WorkBuddy-app.exe: inject.exe loads hook.dll into
+// a node worker, hook.dll IAT-hooks TuringShieldSDK.dll's host-attestation APIs
+// (GetModuleFileNameW, WinVerifyTrust, CryptQueryObject, GetFileVersionInfo*)
+// so they read the stub host + the extracted signature/version data.
+// Returns null when the kit is absent (other platforms) or incomplete.
+function stubKit() {
+  if (process.platform !== "win32" || process.arch !== "x64") return null
+  try {
+    const base = fileURLToPath(new URL("./stub-kit/", import.meta.url))
+    const sdk = join(base, "turing-sdk")
+    const files = [
+      join(base, "hook.dll"),
+      join(base, "inject.exe"),
+      join(base, "sig.der"),
+      join(base, "host", "WorkBuddy-app.exe"),
+      join(sdk, "index.cjs"),
+      join(sdk, "build", "Release", "turing_sdk.node"),
+      join(sdk, "build", "Release", "TuringShieldSDK.dll"),
+    ]
+    for (const f of files) if (!fileExists(f)) return null
+    if (variantOf(sdk) !== "domestic") return null
+    return { base, sdk, hook: join(base, "hook.dll"), inject: join(base, "inject.exe"), host: join(base, "host", "WorkBuddy-app.exe") }
+  } catch {
+    return null
+  }
+}
+
+function mintViaWorker(sdkDir, runtime, key, stub = null) {
   return new Promise((resolve, reject) => {
     const env = {
       ...process.env,
       TURING_SDK_DIR: sdkDir,
       TURING_CHANNEL_ID: process.env.TURING_CHANNEL_ID || "109144",
       TURING_PRODUCT_NAME: process.env.TURING_PRODUCT_NAME || "WorkBuddy",
-      TURING_PRODUCT_VERSION: process.env.TURING_PRODUCT_VERSION || process.env.WORKBUDDY_APP_VERSION || appVersionOf(sdkDir) || "5.13.2",
+      TURING_PRODUCT_VERSION: process.env.TURING_PRODUCT_VERSION || process.env.WORKBUDDY_APP_VERSION || appVersionOf(sdkDir) || (stub ? "5.14.2" : "5.13.2"),
       TURING_KEYCHAIN_STORAGE: "false",
       TURING_TIMEOUT_MS: "10000",
     }
@@ -353,7 +385,17 @@ function mintViaWorker(sdkDir, runtime, key) {
     const host = appHostFor(sdkDir) || String(process.env.WORKBUDDY_TURING_HOST ?? "").trim()
     let child
     try {
-      if (host) {
+      if (stub) {
+        // Stub-host kit: node worker, with hook.dll injected so TuringShieldSDK
+        // reads the 4 KB stub host instead of the 195 MB official exe.
+        if (!runtime || runtime.cmd) {
+          reject(new Error("no node.exe runtime found for the WorkBuddy stub kit (set WORKBUDDY_NODE_BIN)"))
+          return
+        }
+        child = spawn(stub.inject, [stub.hook, runtime.file, WORKER, "token"], {
+          env: { ...env, WORKBUDDY_HOOK_HOST: stub.host }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        })
+      } else if (host) {
         // TuringShieldSDK.dll attests the host executable that loads it. A
         // node.exe host signs a token that a CN chat accepts (200) and then
         // the session is revoked asynchronously seconds later (12153);
@@ -473,19 +515,27 @@ async function mintOnce(key, st) {
       const canLocal = process.platform === "win32" || process.platform === "darwin"
       const remote = remoteTuringUrl()
       if (canLocal) {
-        const { dir, why } = resolveSdk()
-        if (dir) {
-          // The official WorkBuddy-app.exe is the host that makes the token
-          // valid (it attests the host exe); a node binary is only needed
-          // where no host exe exists. Don't require node first: a bun host
-          // with no node in PATH still has the official host.
+        const explicitSdk = String(process.env.WORKBUDDY_TURING_SDK_DIR ?? "").trim()
+        const kit = explicitSdk ? null : stubKit()
+        if (kit) {
           const runtime = nodeRuntime()
-          if (!appHostFor(dir) && !runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)", st)
-          token = await mintViaWorker(dir, runtime, key)
-        } else if (remote) {
-          token = await remoteMint(key)
+          if (!runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)", st)
+          token = await mintViaWorker(kit.sdk, runtime, key, kit)
         } else {
-          return mintFailed(why || "no sdk", st)
+          const { dir, why } = resolveSdk()
+          if (dir) {
+            // The official WorkBuddy-app.exe is the host that makes the token
+            // valid (it attests the host exe); a node binary is only needed
+            // where no host exe exists. Don't require node first: a bun host
+            // with no node in PATH still has the official host.
+            const runtime = nodeRuntime()
+            if (!appHostFor(dir) && !runtime) return mintFailed("no node binary found (set WORKBUDDY_NODE_BIN)", st)
+            token = await mintViaWorker(dir, runtime, key)
+          } else if (remote) {
+            token = await remoteMint(key)
+          } else {
+            return mintFailed(why || "no sdk", st)
+          }
         }
       } else if (remote) {
         token = await remoteMint(key)
